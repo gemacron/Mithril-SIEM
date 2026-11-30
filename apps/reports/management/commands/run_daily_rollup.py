@@ -69,6 +69,7 @@ class Command(BaseCommand):
             triggered_by='cli_manual',
             vacuum=True,
             vacuum_full=vacuum_full,
+            progress_cb=lambda msg: self.stdout.write(msg),
         )
         self.stdout.write(
             self.style.SUCCESS(

@@ -1,4 +1,5 @@
 import time
+from contextlib import contextmanager
 from datetime import datetime, date, time as dt_time, timedelta
 from django.conf import settings
 from django.db import connection, transaction
@@ -181,52 +182,71 @@ def _is_postgres():
     return connection.vendor == 'postgresql'
 
 
+@contextmanager
+def _unlimited_statement_timeout():
+    """
+    Desactiva temporalmente statement_timeout a nivel de sesión en PostgreSQL para procesos ETL/purga
+    y restaura el valor anterior (15000ms) al finalizar, evitando timeouts en tablas multi-millón.
+    """
+    if not _is_postgres():
+        yield
+        return
+    prev_timeout = '15000'
+    try:
+        with connection.cursor() as cur:
+            cur.execute("SHOW statement_timeout")
+            row = cur.fetchone()
+            if row and row[0]:
+                prev_timeout = str(row[0])
+            cur.execute("SET statement_timeout = '0'")
+        yield
+    finally:
+        try:
+            with connection.cursor() as cur:
+                cur.execute("SET statement_timeout = %s", [prev_timeout])
+        except Exception:
+            pass
+
+
 def discover_unclosed_dates(include_today=False):
     """
-    Descubre todas las fechas locales presentes en TrafficLog o SecurityEvent que todavía
-    requieren consolidación o purga de datos crudos.
+    Descubre todas las fechas locales presentes en TrafficLog o SecurityEvent en O(1) ms
+    usando los índices B-tree de created_at (MIN/MAX + exists por día), evitando full-table scans.
     """
     today_local = timezone.localdate()
-    tz_name = str(settings.TIME_ZONE or 'UTC')
-    found_dates = set()
+    max_allowed = today_local if include_today else (today_local - timedelta(days=1))
+    min_dt = None
+    max_dt = None
 
-    if _is_postgres():
-        with connection.cursor() as cur:
-            cur.execute("SET LOCAL statement_timeout = '0'")
-            cur.execute(
-                """
-                SELECT DISTINCT (created_at AT TIME ZONE %s)::date AS d
-                FROM detection_trafficlog
-                ORDER BY d ASC
-                """,
-                [tz_name],
-            )
-            for (d_val,) in cur.fetchall():
-                if d_val and (include_today or d_val < today_local):
-                    found_dates.add(d_val)
+    with _unlimited_statement_timeout():
+        for model_cls in (TrafficLog, SecurityEvent):
+            first_dt = model_cls.objects.order_by('created_at').values_list('created_at', flat=True).first()
+            last_dt = model_cls.objects.order_by('-created_at').values_list('created_at', flat=True).first()
+            if first_dt and (min_dt is None or first_dt < min_dt):
+                min_dt = first_dt
+            if last_dt and (max_dt is None or last_dt > max_dt):
+                max_dt = last_dt
 
-            cur.execute(
-                """
-                SELECT DISTINCT (created_at AT TIME ZONE %s)::date AS d
-                FROM detection_securityevent
-                ORDER BY d ASC
-                """,
-                [tz_name],
-            )
-            for (d_val,) in cur.fetchall():
-                if d_val and (include_today or d_val < today_local):
-                    found_dates.add(d_val)
-    else:
-        for dt_val in TrafficLog.objects.values_list('created_at', flat=True).iterator(chunk_size=5000):
-            d_val = timezone.localtime(dt_val).date()
-            if include_today or d_val < today_local:
-                found_dates.add(d_val)
-        for dt_val in SecurityEvent.objects.values_list('created_at', flat=True).iterator(chunk_size=2000):
-            d_val = timezone.localtime(dt_val).date()
-            if include_today or d_val < today_local:
-                found_dates.add(d_val)
+        if min_dt is None or max_dt is None:
+            return []
 
-    return sorted(found_dates)
+        start_d = timezone.localtime(min_dt).date()
+        end_d = min(timezone.localtime(max_dt).date(), max_allowed)
+        if start_d > end_d:
+            return []
+
+        found_dates = []
+        cur_d = start_d
+        while cur_d <= end_d:
+            d_start, d_end = get_local_day_bounds(cur_d)
+            if (
+                TrafficLog.objects.filter(created_at__gte=d_start, created_at__lt=d_end).exists()
+                or SecurityEvent.objects.filter(created_at__gte=d_start, created_at__lt=d_end).exists()
+            ):
+                found_dates.append(cur_d)
+            cur_d += timedelta(days=1)
+
+    return found_dates
 
 
 def consolidate_day(target_date, triggered_by='celery_beat'):
@@ -726,27 +746,27 @@ def purge_raw_traffic_for_day(target_date, chunk_size=25000):
     total_deleted = 0
 
     if _is_postgres():
-        while True:
-            with connection.cursor() as cur:
-                cur.execute("SET LOCAL statement_timeout = '0'")
-                cur.execute(
-                    """
-                    WITH batch_ids AS (
-                        SELECT id
-                        FROM detection_trafficlog
-                        WHERE created_at >= %s AND created_at < %s
-                        LIMIT %s
+        with _unlimited_statement_timeout():
+            while True:
+                with connection.cursor() as cur:
+                    cur.execute(
+                        """
+                        WITH batch_ids AS (
+                            SELECT id
+                            FROM detection_trafficlog
+                            WHERE created_at >= %s AND created_at < %s
+                            LIMIT %s
+                        )
+                        DELETE FROM detection_trafficlog
+                        WHERE id IN (SELECT id FROM batch_ids)
+                        """,
+                        [day_start, day_end, int(chunk_size)],
                     )
-                    DELETE FROM detection_trafficlog
-                    WHERE id IN (SELECT id FROM batch_ids)
-                    """,
-                    [day_start, day_end, int(chunk_size)],
-                )
-                deleted_now = cur.rowcount or 0
-            total_deleted += deleted_now
-            if deleted_now < chunk_size:
-                break
-            time.sleep(0.05)  # Ceder I/O a la ingesta en vivo de mithril-web
+                    deleted_now = cur.rowcount or 0
+                total_deleted += deleted_now
+                if deleted_now < chunk_size:
+                    break
+                time.sleep(0.05)  # Ceder I/O a la ingesta en vivo de mithril-web
     else:
         deleted_now, _ = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end).delete()
         total_deleted = int(deleted_now or 0)
@@ -796,6 +816,7 @@ def consolidate_and_purge_pending_days(
     vacuum=True,
     vacuum_full=False,
     retention_days=None,
+    progress_cb=None,
 ):
     """
     Orquestador nocturno (00:00) y de puesta al día:
@@ -805,6 +826,13 @@ def consolidate_and_purge_pending_days(
        respetando MITHRIL_RAW_RETENTION_DAYS (por defecto 0 = conservar solo el día en curso).
     4. Ejecuta VACUUM (ANALYZE) y registra auditoría inmutable en AuditTrail.
     """
+    def _emit(msg):
+        if progress_cb:
+            try:
+                progress_cb(msg)
+            except Exception:
+                pass
+
     today_local = timezone.localdate()
     if retention_days is None:
         retention_days = int(getattr(settings, 'MITHRIL_RAW_RETENTION_DAYS', 0))
@@ -812,6 +840,7 @@ def consolidate_and_purge_pending_days(
     purge_before_date = today_local - timedelta(days=retention_days)
 
     candidate_dates = discover_unclosed_dates(include_today=include_today_preview)
+    _emit(f"🗓️ Días detectados para revisión: {len(candidate_dates)} ({', '.join(d.isoformat() for d in candidate_dates) or 'ninguno'})")
     summary = {
         'days_consolidated': [],
         'days_purged': [],
@@ -821,37 +850,47 @@ def consolidate_and_purge_pending_days(
         'vacuum_executed': False,
     }
 
-    for target_date in candidate_dates:
-        existing_batch = DailyRollupBatch.objects.filter(calendar_day_id=target_date).first()
-        day_start, day_end = get_local_day_bounds(target_date)
-        has_raw_rows = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end).exists()
+    with _unlimited_statement_timeout():
+        for target_date in candidate_dates:
+            existing_batch = DailyRollupBatch.objects.filter(calendar_day_id=target_date).first()
+            day_start, day_end = get_local_day_bounds(target_date)
+            has_raw_rows = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end).exists()
 
-        # Consolidar si nunca se consolidó, si falló antes, si es vista previa de hoy, o si todavía hay datos crudos nuevos
-        needs_rollup = (
-            target_date == today_local
-            or existing_batch is None
-            or existing_batch.status in ('PENDING', 'RUNNING', 'FAILED')
-            or (existing_batch.status == 'PURGED' and has_raw_rows)
-            or (existing_batch.status == 'COMPLETED' and has_raw_rows and existing_batch.raw_rows_processed == 0)
-        )
+            # Consolidar si nunca se consolidó, si falló antes, si es vista previa de hoy, o si todavía hay datos crudos nuevos
+            needs_rollup = (
+                target_date == today_local
+                or existing_batch is None
+                or existing_batch.status in ('PENDING', 'RUNNING', 'FAILED')
+                or (existing_batch.status == 'PURGED' and has_raw_rows)
+                or (existing_batch.status == 'COMPLETED' and has_raw_rows and existing_batch.raw_rows_processed == 0)
+            )
 
-        try:
-            if needs_rollup:
-                batch = consolidate_day(target_date, triggered_by=triggered_by)
-                summary['days_consolidated'].append(target_date.isoformat())
-                summary['total_raw_processed'] += int(batch.raw_rows_processed or 0)
+            try:
+                if needs_rollup:
+                    _emit(f"📊 Consolidando {target_date.isoformat()}...")
+                    batch = consolidate_day(target_date, triggered_by=triggered_by)
+                    summary['days_consolidated'].append(target_date.isoformat())
+                    summary['total_raw_processed'] += int(batch.raw_rows_processed or 0)
+                    _emit(
+                        f"   ✅ {target_date.isoformat()}: {batch.raw_rows_processed:,} crudos -> "
+                        f"{batch.facts_generated} hechos ({batch.duration_seconds:.2f}s)"
+                    )
 
-            if purge_raw and target_date < purge_before_date and has_raw_rows:
-                purged_cnt = purge_raw_traffic_for_day(target_date)
-                summary['days_purged'].append(target_date.isoformat())
-                summary['total_raw_purged'] += int(purged_cnt or 0)
-        except Exception as err:
-            summary['errors'].append(f"{target_date.isoformat()}: {err}")
+                if purge_raw and target_date < purge_before_date and has_raw_rows:
+                    _emit(f"🧹 Purgando tráfico crudo cerrado de {target_date.isoformat()} en lotes de 25,000...")
+                    purged_cnt = purge_raw_traffic_for_day(target_date)
+                    summary['days_purged'].append(target_date.isoformat())
+                    summary['total_raw_purged'] += int(purged_cnt or 0)
+                    _emit(f"   ✅ {target_date.isoformat()}: {purged_cnt:,} registros crudos eliminados.")
+            except Exception as err:
+                summary['errors'].append(f"{target_date.isoformat()}: {err}")
+                _emit(f"   ❌ Error en {target_date.isoformat()}: {err}")
 
     cleanup_auxiliary_tables()
 
     if (summary['total_raw_purged'] > 0 or vacuum_full) and (vacuum or vacuum_full):
         try:
+            _emit("🗜️ Ejecutando VACUUM FULL ANALYZE (compactando espacio en disco)..." if vacuum_full else "🗜️ Ejecutando VACUUM (ANALYZE)...")
             summary['vacuum_executed'] = run_vacuum_maintenance(full=vacuum_full)
         except Exception as vac_err:
             summary['errors'].append(f"VACUUM: {vac_err}")
