@@ -21,6 +21,7 @@ from apps.detection.engine import (
     invalidate_reputation_cache,
 )
 from apps.reports.models import AuditTrail
+from apps.reports.warehouse import record_security_decision_feedback
 from apps.notifications.services import (
     send_telegram_alert,
     sync_candidate_telegram_messages,
@@ -344,7 +345,7 @@ def approve_candidate_view(request, candidate_id):
             defaults={'is_synced': False}
         )
 
-    # 5. Registrar en auditoría
+    # 5. Registrar en auditoría y dataset supervisado de aprendizaje (TRUE_POSITIVE)
     AuditTrail.objects.create(
         user=request.user,
         action='APPROVE_BAN',
@@ -355,6 +356,17 @@ def approve_candidate_view(request, candidate_id):
             'reason': candidate.suggested_reason
         },
         ip_address=request.META.get('REMOTE_ADDR')
+    )
+    record_security_decision_feedback(
+        decision_label='TRUE_POSITIVE',
+        client_ip=ip_str,
+        decision_source='WEB_UI',
+        candidate=candidate,
+        security_event=candidate.trigger_event,
+        reviewer_user=request.user,
+        reviewer_label=request.user.username,
+        operator_note=candidate.suggested_reason,
+        ban_duration_hours=duration_hours,
     )
 
     # 6. Notificar a Telegram y sincronizar botones del candidato en todos los chats (sin duplicar mensajes)
@@ -409,6 +421,16 @@ def dismiss_candidate_view(request, candidate_id):
         target=f"IP: {candidate.client_ip}",
         details={'candidate_id': candidate.id},
         ip_address=request.META.get('REMOTE_ADDR')
+    )
+    record_security_decision_feedback(
+        decision_label='FALSE_POSITIVE',
+        client_ip=candidate.client_ip,
+        decision_source='WEB_UI',
+        candidate=candidate,
+        security_event=candidate.trigger_event,
+        reviewer_user=request.user,
+        reviewer_label=request.user.username,
+        operator_note=request.POST.get('dismiss_reason', '').strip() or f"Descartado como tráfico legítimo / falso positivo ({candidate.suggested_reason})",
     )
     sync_candidate_telegram_messages(
         candidate.id,
@@ -516,6 +538,16 @@ def manual_ban_ip_view(request):
         details={'duration_hours': duration_hours, 'reason': reason, 'log_id': log_id},
         ip_address=request.META.get('REMOTE_ADDR')
     )
+    record_security_decision_feedback(
+        decision_label='TRUE_POSITIVE',
+        client_ip=ip_str,
+        decision_source='MANUAL_BAN',
+        log_obj=TrafficLog.objects.filter(id=int(log_id)).first() if (log_id and log_id.isdigit()) else None,
+        reviewer_user=request.user,
+        reviewer_label=request.user.username,
+        operator_note=reason,
+        ban_duration_hours=duration_hours,
+    )
 
     send_telegram_alert(
         title="🛑 Bloqueo Directo de IP Ejecutado",
@@ -574,6 +606,14 @@ def revoke_ban_view(request, ban_id):
         target=f"IP: {ban.client_ip}",
         details={'ban_id': ban.id},
         ip_address=request.META.get('REMOTE_ADDR')
+    )
+    record_security_decision_feedback(
+        decision_label='REVOKED_FALSE_POSITIVE',
+        client_ip=ban.client_ip,
+        decision_source='WEB_UI',
+        reviewer_user=request.user,
+        reviewer_label=request.user.username,
+        operator_note=f"Bloqueo revocado manualmente por {request.user.username} (Motivo original: {ban.reason[:200]})",
     )
 
     send_telegram_alert(

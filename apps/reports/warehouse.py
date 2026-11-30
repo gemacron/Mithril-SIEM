@@ -1,4 +1,5 @@
 import time
+import urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, date, time as dt_time, timedelta
 from django.conf import settings
@@ -21,6 +22,7 @@ from .models import (
     DailySecurityRuleFact,
     DailyTopAttackerFact,
     DailyTopUriFact,
+    SecurityDecisionFeedback,
 )
 
 
@@ -908,3 +910,146 @@ def consolidate_and_purge_pending_days(
         )
 
     return summary
+
+
+def record_security_decision_feedback(
+    decision_label,
+    client_ip,
+    decision_source='WEB_UI',
+    candidate=None,
+    security_event=None,
+    log_obj=None,
+    reviewer_user=None,
+    reviewer_label='',
+    operator_note='',
+    ban_duration_hours=None,
+):
+    """
+    Registra de forma permanente e inmutable una muestra etiquetada (FALSE_POSITIVE, TRUE_POSITIVE
+    o REVOKED_FALSE_POSITIVE) con todas las características HTTP y de contexto en
+    SecurityDecisionFeedback para futuro entrenamiento de agentes IA/ML.
+    Nunca interrumpe el flujo operativo principal si ocurre algún error secundario.
+    """
+    try:
+        ip_str = str(client_ip or '').strip()
+        if not ip_str:
+            return None
+
+        today_local = timezone.localdate()
+        cal_day = get_or_create_calendar_day(today_local)
+
+        ev = security_event
+        if ev is None and candidate is not None:
+            ev = getattr(candidate, 'trigger_event', None)
+        if ev is None:
+            ev = (
+                SecurityEvent.objects.filter(client_ip=ip_str)
+                .select_related('rule', 'node')
+                .order_by('-created_at')
+                .first()
+            )
+        ev_details = ev.details if (ev and isinstance(ev.details, dict)) else {}
+
+        lg = log_obj
+        if lg is None and ev_details.get('log_id'):
+            lg = TrafficLog.objects.filter(id=ev_details.get('log_id')).select_related('node').first()
+        if lg is None:
+            lg = TrafficLog.objects.filter(client_ip=ip_str).select_related('node').order_by('-created_at').first()
+
+        rep = IpReputation.objects.filter(client_ip=ip_str).first()
+
+        node_id = None
+        if lg and lg.node_id:
+            node_id = lg.node_id
+        elif ev and ev.node_id:
+            node_id = ev.node_id
+        proxy_dim = get_or_create_proxy_dim(node_id) if node_id else None
+
+        cc_raw = (
+            (lg.country_code if lg and lg.country_code else '')
+            or ev_details.get('country_code')
+            or (rep.country_code if rep and rep.country_code else '')
+            or 'XX'
+        )
+        cname_raw = (
+            (lg.country_name if lg and lg.country_name else '')
+            or ev_details.get('country_name')
+            or ''
+        )
+        country_dim = get_or_create_country_dim(cc_raw, cname_raw)
+
+        rule_dim = get_or_create_rule_dim(ev.rule_id if ev else None) if ev else None
+
+        method = (lg.http_method if lg else ev_details.get('http_method') or 'GET').upper()[:12]
+        uri_path = str((lg.uri if lg else ev_details.get('uri')) or '/')
+        query_params = str((lg.query_params if lg else (ev_details.get('query_params') or ev_details.get('query'))) or '')
+        full_raw = f"{uri_path}?{query_params}" if query_params else uri_path
+        try:
+            decoded_payload = urllib.parse.unquote_plus(urllib.parse.unquote_plus(full_raw))[:2000]
+        except Exception:
+            decoded_payload = full_raw[:2000]
+
+        headers_raw = (
+            lg.raw_headers
+            if (lg and isinstance(lg.raw_headers, dict))
+            else (ev_details.get('headers') if isinstance(ev_details.get('headers'), dict) else {})
+        )
+        host_hdr = str(headers_raw.get('Host') or headers_raw.get('host') or '')[:128]
+        # Conservar solo cabeceras seguras/analíticas (sin cookies ni tokens de sesión)
+        safe_headers = {}
+        for hk, hv in list(headers_raw.items())[:25]:
+            if str(hk).lower() in ('cookie', 'authorization', 'set-cookie', 'x-api-key'):
+                continue
+            safe_headers[str(hk)[:48]] = hv if isinstance(hv, (bool, int, float)) else str(hv)[:260]
+
+        recent_uris = []
+        for r_log in TrafficLog.objects.filter(client_ip=ip_str).order_by('-created_at')[:5]:
+            recent_uris.append({
+                'method': r_log.http_method,
+                'uri': str(r_log.uri or '/')[:180],
+                'status': int(r_log.status_code or 0),
+            })
+
+        eff_reviewer_label = str(reviewer_label or (reviewer_user.username if reviewer_user else 'Sistema'))[:120]
+        risk_score = (
+            int(candidate.accumulated_score)
+            if (candidate and candidate.accumulated_score is not None)
+            else (int(rep.current_risk_score) if rep else 0)
+        )
+        violations_cnt = int(rep.total_violations) if rep else (1 if ev else 0)
+
+        return SecurityDecisionFeedback.objects.create(
+            calendar_day=cal_day,
+            proxy=proxy_dim,
+            country=country_dim,
+            rule_dim=rule_dim,
+            candidate=candidate,
+            security_event=ev,
+            reviewer_user=reviewer_user,
+            decision_label=decision_label,
+            decision_source=decision_source,
+            reviewer_label=eff_reviewer_label,
+            operator_note=str(operator_note or (candidate.suggested_reason if candidate else ''))[:1000],
+            ban_duration_hours=ban_duration_hours,
+            client_ip=ip_str,
+            is_cloudflare=bool(headers_raw.get('is_cloudflare') or ev_details.get('is_cloudflare')),
+            is_local_ip=bool(headers_raw.get('is_local_ip') or cc_raw == 'LAN'),
+            http_method=method,
+            host_header=host_hdr,
+            uri_path=uri_path[:1500],
+            query_params=query_params[:1500],
+            decoded_payload=decoded_payload,
+            status_code=int((lg.status_code if lg else ev_details.get('status_code')) or 0),
+            bytes_sent=int((lg.bytes_sent if lg else ev_details.get('bytes_sent')) or 0),
+            latency_ms=float((lg.latency_ms if lg else ev_details.get('latency_ms')) or 0.0),
+            user_agent=str((lg.user_agent if lg else (ev_details.get('user_agent') or ev_details.get('agent'))) or '')[:500],
+            referer=str((lg.referer if lg else ev_details.get('referer')) or '')[:500],
+            matched_payload=str((ev.matched_payload if ev else '') or '')[:1000],
+            risk_score_at_decision=max(0, min(100, risk_score)),
+            total_violations_at_decision=max(0, violations_cnt),
+            request_headers_snapshot=safe_headers,
+            recent_uris_sample=recent_uris,
+        )
+    except Exception as exc:
+        print(f"[Mithril Feedback ML] Aviso guardando decisión etiquetada: {exc}", flush=True)
+        return None

@@ -32,7 +32,8 @@
         <li><a href="{% url 'mitigation:active_bans' %}" class="nav-link {% if request.resolver_match.url_name == 'active_bans' %}active{% endif %}">🛑 Bloqueos Activos (<span id="navActiveBansCount">{{ active_bans_count|default:"0" }}</span>)</a></li>
         <li><a href="{% url 'nodes:list' %}" class="nav-link {% if request.resolver_match.app_name == 'nodes' %}active{% endif %}">📡 Nodos Proxy (<span id="navOnlineNodesCount">{{ online_nodes_count|default:"0" }}</span>)</a></li>
         <li><a href="{% url 'detection:rules' %}" class="nav-link {% if request.resolver_match.app_name == 'detection' %}active{% endif %}">⚙️ Reglas</a></li>
-        <li><a href="{% url 'reports:index' %}" class="nav-link {% if request.resolver_match.app_name == 'reports' %}active{% endif %}">📜 Reportes</a></li>
+        <li><a href="{% url 'reports:charts' %}" class="nav-link {% if request.resolver_match.url_name == 'charts' %}active{% endif %}">📈 Gráficos</a></li>
+        <li><a href="{% url 'reports:index' %}" class="nav-link {% if request.resolver_match.app_name == 'reports' and request.resolver_match.url_name != 'charts' %}active{% endif %}">📜 Reportes</a></li>
       </ul>
     </nav>
 

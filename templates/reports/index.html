@@ -14,7 +14,10 @@
   </div>
 
   <div style="display: flex; gap: 0.6rem; flex-wrap: wrap;">
-    <a href="{% url 'reports:historical' %}" class="btn btn-cyan">
+    <a href="{% url 'reports:charts' %}" class="btn btn-cyan">
+      📈 Gráficos y Dataset IA
+    </a>
+    <a href="{% url 'reports:historical' %}" class="btn btn-dim">
       📊 Informes Históricos Mensual / Anual ({{ consolidated_days_count|default:"0" }}d)
     </a>
     <a href="{% url 'reports:export_csv' %}?type=traffic" class="btn btn-dim">

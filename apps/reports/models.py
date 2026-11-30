@@ -362,3 +362,112 @@ class DailyTopUriFact(models.Model):
         ]
         verbose_name = 'Hecho Diario Top Ruta URI'
         verbose_name_plural = 'Hechos Diarios Top Rutas URI'
+
+
+class SecurityDecisionFeedback(models.Model):
+    """
+    Dataset relacional supervisado de decisiones de operadores (Web UI y Telegram).
+    Almacena de forma permanente cada petición descartada (falso positivo), confirmada (ataque real)
+    o revocada con su snapshot técnico completo (URI, query, payload decodificado, headers, UA,
+    regla, proxy, país y contexto de rutas recientes) para entrenar futuros agentes IA/ML,
+    incluso después de que la purga nocturna elimine TrafficLog crudo.
+    """
+    DECISION_LABEL_CHOICES = [
+        ('FALSE_POSITIVE', 'Descartado (Falso Positivo / Legítimo)'),
+        ('TRUE_POSITIVE', 'Confirmado (Ataque Real / Bloqueado)'),
+        ('REVOKED_FALSE_POSITIVE', 'Bloqueo Revocado (Falso Positivo Posterior)'),
+    ]
+
+    DECISION_SOURCE_CHOICES = [
+        ('WEB_UI', 'Panel Web Mithril'),
+        ('TELEGRAM_BOT', 'Bot Interactivo Telegram'),
+        ('MANUAL_BAN', 'Bloqueo Manual Directo'),
+    ]
+
+    calendar_day = models.ForeignKey(
+        DimCalendarDay,
+        on_delete=models.PROTECT,
+        related_name='decision_feedbacks',
+    )
+    proxy = models.ForeignKey(
+        DimProxy,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='decision_feedbacks',
+    )
+    country = models.ForeignKey(
+        DimCountry,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='decision_feedbacks',
+    )
+    rule_dim = models.ForeignKey(
+        DimSecurityRule,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='decision_feedbacks',
+    )
+    candidate = models.ForeignKey(
+        'mitigation.BanCandidate',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='feedback_records',
+    )
+    security_event = models.ForeignKey(
+        'detection.SecurityEvent',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='feedback_records',
+    )
+    reviewer_user = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='security_feedbacks',
+    )
+
+    decision_label = models.CharField(max_length=32, choices=DECISION_LABEL_CHOICES, db_index=True)
+    decision_source = models.CharField(max_length=24, choices=DECISION_SOURCE_CHOICES, default='WEB_UI', db_index=True)
+    reviewer_label = models.CharField(max_length=120, blank=True, default='')
+    operator_note = models.TextField(blank=True, default='')
+    ban_duration_hours = models.IntegerField(null=True, blank=True)
+
+    # Snapshot completo e inmutable de features HTTP para aprendizaje automático
+    client_ip = models.GenericIPAddressField(db_index=True)
+    is_cloudflare = models.BooleanField(default=False)
+    is_local_ip = models.BooleanField(default=False)
+    http_method = models.CharField(max_length=12, blank=True, default='GET')
+    host_header = models.CharField(max_length=128, blank=True, default='')
+    uri_path = models.TextField(blank=True, default='/')
+    query_params = models.TextField(blank=True, default='')
+    decoded_payload = models.TextField(blank=True, default='')
+    status_code = models.PositiveIntegerField(default=0)
+    bytes_sent = models.BigIntegerField(default=0)
+    latency_ms = models.FloatField(default=0.0)
+    user_agent = models.TextField(blank=True, default='')
+    referer = models.TextField(blank=True, default='')
+    matched_payload = models.TextField(blank=True, default='')
+    risk_score_at_decision = models.PositiveSmallIntegerField(default=0)
+    total_violations_at_decision = models.PositiveIntegerField(default=0)
+    request_headers_snapshot = models.JSONField(default=dict, blank=True)
+    recent_uris_sample = models.JSONField(default=list, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['decision_label', 'calendar_day'], name='idx_feedback_label_day'),
+            models.Index(fields=['rule_dim', 'decision_label'], name='idx_feedback_rule_label'),
+        ]
+        verbose_name = 'Decisión Etiquetada (Aprendizaje IA/ML)'
+        verbose_name_plural = 'Decisiones Etiquetadas (Dataset IA/ML)'
+
+    def __str__(self):
+        return f"[{self.decision_label}] {self.client_ip} ({self.http_method} {self.uri_path[:40]})"

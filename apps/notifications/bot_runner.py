@@ -17,6 +17,7 @@ from apps.detection.engine import (
 )
 from apps.mitigation.models import BanCandidate, ActiveBan, IpReputation, NodeBanSync
 from apps.reports.models import AuditTrail
+from apps.reports.warehouse import record_security_decision_feedback
 from .models import TelegramConfig, TelegramRecipient, TelegramCandidateMessage
 from .services import (
     _clean_token,
@@ -451,6 +452,16 @@ def _handle_callback_query(bot_token, cq):
                 'reason': candidate.suggested_reason,
             },
         )
+        record_security_decision_feedback(
+            decision_label='TRUE_POSITIVE',
+            client_ip=ip_str,
+            decision_source='TELEGRAM_BOT',
+            candidate=candidate,
+            security_event=candidate.trigger_event,
+            reviewer_label=actor_label,
+            operator_note=candidate.suggested_reason,
+            ban_duration_hours=duration_hours,
+        )
 
         _answer_callback_query(
             bot_token,
@@ -528,6 +539,15 @@ def _handle_callback_query(bot_token, cq):
                 'telegram_chat_id': chat_id,
             },
         )
+        record_security_decision_feedback(
+            decision_label='FALSE_POSITIVE',
+            client_ip=candidate.client_ip,
+            decision_source='TELEGRAM_BOT',
+            candidate=candidate,
+            security_event=candidate.trigger_event,
+            reviewer_label=actor_label,
+            operator_note=f"Descartado vía Telegram por {actor_label} ({candidate.suggested_reason})",
+        )
 
         _answer_callback_query(bot_token, cq_id, f"🗑️ Candidato {candidate.client_ip} descartado.")
 
@@ -589,6 +609,13 @@ def _handle_callback_query(bot_token, cq):
                 'telegram_user_id': str(from_user.get('id', '')),
                 'telegram_chat_id': chat_id,
             },
+        )
+        record_security_decision_feedback(
+            decision_label='REVOKED_FALSE_POSITIVE',
+            client_ip=ban.client_ip,
+            decision_source='TELEGRAM_BOT',
+            reviewer_label=actor_label,
+            operator_note=f"Bloqueo revocado vía Telegram por {actor_label} (Motivo original: {ban.reason[:200]})",
         )
 
         _answer_callback_query(bot_token, cq_id, f"🔓 Bloqueo revocado para {ban.client_ip}.")

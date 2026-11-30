@@ -18,6 +18,7 @@ from .models import (
     DailySecurityRuleFact,
     DailyTopAttackerFact,
     DailyTopUriFact,
+    SecurityDecisionFeedback,
 )
 from apps.detection.models import SecurityEvent, TrafficLog
 from apps.detection.engine import extract_log_ip_meta, resolve_geoip
@@ -343,6 +344,124 @@ def historical_reports_view(request):
 
 
 @login_required
+def charts_dashboard_view(request):
+    """
+    Sección visual interactiva de Gráficos Estadísticos + Dataset de Aprendizaje IA/ML
+    (alimentada 100% por el Data Warehouse relacional y SecurityDecisionFeedback).
+    """
+    ctx = _build_historical_query_context(request)
+
+    # Analítica del dataset etiquetado (Falsos Positivos descartados vs Ataques Confirmados)
+    fb_qs = SecurityDecisionFeedback.objects.select_related('rule_dim', 'proxy', 'country', 'reviewer_user')
+    if ctx['sel_proxy_id'].isdigit():
+        fb_qs = fb_qs.filter(proxy_id=int(ctx['sel_proxy_id']))
+
+    fb_counts_raw = {
+        r['decision_label']: int(r['cnt'])
+        for r in fb_qs.values('decision_label').annotate(cnt=Count('id'))
+    }
+    tp_cnt = fb_counts_raw.get('TRUE_POSITIVE', 0)
+    fp_cnt = fb_counts_raw.get('FALSE_POSITIVE', 0)
+    rev_cnt = fb_counts_raw.get('REVOKED_FALSE_POSITIVE', 0)
+    total_fb = tp_cnt + fp_cnt + rev_cnt
+    precision_pct = round((tp_cnt / total_fb) * 100.0, 1) if total_fb > 0 else 0.0
+
+    # Desglose por regla de seguridad para identificar reglas con falsos positivos
+    fb_by_rule = list(
+        fb_qs.values('rule_dim__code', 'rule_dim__name')
+        .annotate(
+            total=Count('id'),
+            tp=Count('id', filter=Q(decision_label='TRUE_POSITIVE')),
+            fp=Count('id', filter=Q(decision_label__in=['FALSE_POSITIVE', 'REVOKED_FALSE_POSITIVE'])),
+        )
+        .order_by('-fp', '-total')[:10]
+    )
+    for row in fb_by_rule:
+        row['code'] = row['rule_dim__code'] or 'MANUAL/HEUR'
+        row['name'] = row['rule_dim__name'] or 'Sin regla asociada'
+        row['fp_rate'] = round((row['fp'] / row['total']) * 100.0, 1) if row['total'] else 0.0
+
+    fb_by_source = {
+        r['decision_source']: int(r['cnt'])
+        for r in fb_qs.values('decision_source').annotate(cnt=Count('id'))
+    }
+    recent_feedbacks = list(fb_qs.order_by('-created_at')[:25])
+
+    ctx['ml_stats'] = {
+        'total': total_fb,
+        'true_positives': tp_cnt,
+        'false_positives': fp_cnt,
+        'revoked': rev_cnt,
+        'precision_pct': precision_pct,
+        'by_rule': fb_by_rule,
+        'by_source': fb_by_source,
+    }
+    ctx['recent_feedbacks'] = recent_feedbacks
+    ctx['charts_payload'] = {
+        'time_series': ctx['time_series'],
+        'hourly_series': ctx['hourly_series'],
+        'kpis': ctx['kpis'],
+        'by_proxy': ctx['by_proxy'],
+        'top_countries': ctx['top_countries'],
+        'top_rules': ctx['top_rules'],
+        'ml_stats': ctx['ml_stats'],
+    }
+    return render(request, 'reports/charts.html', ctx)
+
+
+@login_required
+def export_ml_jsonl_view(request):
+    """
+    Exporta el dataset supervisado SecurityDecisionFeedback en formato JSONL
+    (1 registro JSON por línea), estándar listo para entrenar agentes IA/ML.
+    """
+    response = HttpResponse(content_type='application/x-ndjson; charset=utf-8')
+    response['Content-Disposition'] = 'attachment; filename="mithril_ml_feedback_dataset.jsonl"'
+
+    qs = SecurityDecisionFeedback.objects.select_related('proxy', 'country', 'rule_dim').order_by('-created_at')[:20000]
+    lines = []
+    for fb in qs:
+        sample = {
+            'id': fb.id,
+            'timestamp': timezone.localtime(fb.created_at).isoformat(),
+            'date': fb.calendar_day_id.isoformat(),
+            'label': fb.decision_label,
+            'is_attack': fb.decision_label == 'TRUE_POSITIVE',
+            'source': fb.decision_source,
+            'reviewer': fb.reviewer_label,
+            'operator_note': fb.operator_note,
+            'ban_duration_hours': fb.ban_duration_hours,
+            'features': {
+                'client_ip': fb.client_ip,
+                'is_cloudflare': fb.is_cloudflare,
+                'is_local_ip': fb.is_local_ip,
+                'country_code': fb.country_id or 'XX',
+                'proxy_name': fb.proxy.name if fb.proxy else '',
+                'rule_code': fb.rule_dim.code if fb.rule_dim else '',
+                'rule_category': fb.rule_dim.category if fb.rule_dim else '',
+                'http_method': fb.http_method,
+                'host_header': fb.host_header,
+                'uri_path': fb.uri_path,
+                'query_params': fb.query_params,
+                'decoded_payload': fb.decoded_payload,
+                'status_code': fb.status_code,
+                'bytes_sent': fb.bytes_sent,
+                'latency_ms': fb.latency_ms,
+                'user_agent': fb.user_agent,
+                'referer': fb.referer,
+                'matched_payload': fb.matched_payload,
+                'risk_score': fb.risk_score_at_decision,
+                'total_violations': fb.total_violations_at_decision,
+                'headers': fb.request_headers_snapshot,
+                'recent_uris': fb.recent_uris_sample,
+            },
+        }
+        lines.append(json.dumps(sample, ensure_ascii=False))
+    response.write('\n'.join(lines))
+    return response
+
+
+@login_required
 def trigger_rollup_view(request):
     """Lanza la consolidación diaria en paralelo en mithril-worker (sin bloquear mithril-web)."""
     if request.method != 'POST':
@@ -460,7 +579,35 @@ def export_csv_view(request):
 
     writer = csv.writer(response)
 
-    if data_type == 'historical':
+    if data_type == 'ml_feedback':
+        writer.writerow([
+            'ID', 'Fecha', 'Etiqueta', 'Es Ataque', 'Origen Decisión', 'Operador',
+            'IP Cliente', 'País', 'Proxy', 'Regla', 'Método', 'Host', 'URI',
+            'Query', 'HTTP Status', 'User-Agent', 'Payload Coincidente', 'Score Riesgo', 'Nota'
+        ])
+        for fb in SecurityDecisionFeedback.objects.select_related('proxy', 'country', 'rule_dim').order_by('-created_at')[:10000]:
+            writer.writerow([
+                fb.id,
+                timezone.localtime(fb.created_at).strftime('%Y-%m-%d %H:%M:%S'),
+                fb.decision_label,
+                1 if fb.decision_label == 'TRUE_POSITIVE' else 0,
+                fb.decision_source,
+                fb.reviewer_label,
+                fb.client_ip,
+                fb.country_id or 'XX',
+                fb.proxy.name if fb.proxy else '',
+                fb.rule_dim.code if fb.rule_dim else '',
+                fb.http_method,
+                fb.host_header,
+                fb.uri_path,
+                fb.query_params,
+                fb.status_code,
+                fb.user_agent,
+                fb.matched_payload,
+                fb.risk_score_at_decision,
+                fb.operator_note,
+            ])
+    elif data_type == 'historical':
         ctx = _build_historical_query_context(request)
         writer.writerow(['Periodo', 'Peticiones', 'Errores 4xx/5xx', 'Peticiones Maliciosas', 'Eventos Seguridad', 'Bloqueos Creados', 'Volumen'])
         for row in ctx['time_series']:
@@ -525,7 +672,18 @@ def export_csv_view(request):
 def export_json_view(request):
     data_type = request.GET.get('type', 'audit')
 
-    if data_type == 'historical':
+    if data_type == 'ml_feedback':
+        records = list(
+            SecurityDecisionFeedback.objects.select_related('proxy', 'country', 'rule_dim').values(
+                'id', 'created_at', 'decision_label', 'decision_source', 'reviewer_label',
+                'operator_note', 'ban_duration_hours', 'client_ip', 'country_id',
+                'proxy__name', 'rule_dim__code', 'http_method', 'host_header', 'uri_path',
+                'query_params', 'decoded_payload', 'status_code', 'user_agent',
+                'matched_payload', 'risk_score_at_decision', 'recent_uris_sample',
+            )[:5000]
+        )
+        return JsonResponse({'export_type': 'ml_feedback', 'count': len(records), 'records': records})
+    elif data_type == 'historical':
         ctx = _build_historical_query_context(request)
         return JsonResponse({
             'export_type': 'historical_warehouse',

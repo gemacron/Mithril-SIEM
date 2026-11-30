@@ -17,6 +17,7 @@
     </div>
 
     <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
+      <a href="{% url 'reports:charts' %}?period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">📈 Ver Gráficos y Dataset IA</a>
       <a href="{% url 'reports:index' %}" class="btn btn-dim">← Explorador del Día y Auditoría</a>
       <a href="{% url 'reports:export_csv' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-dim">
         📄 Exportar Serie (CSV)
