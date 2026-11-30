@@ -22,6 +22,25 @@ SEVERITY_RANK = {
     'CRITICAL': 4,
 }
 
+# Deduplicación anti-spam en RAM (evita alertas repetidas por ráfagas concurrentes)
+_TG_DEDUP_LOCK = threading.Lock()
+_TG_CANDIDATE_DEDUP = {}   # key ('cand:<id>' | 'ip:<ip>') -> monotonic_ts
+_TG_ALERT_DEDUP = {}       # key (title, msg_prefix) -> monotonic_ts
+
+
+def _claim_dedup_slot(store, key, ttl_sec):
+    now_m = time.monotonic()
+    with _TG_DEDUP_LOCK:
+        if len(store) > 3000:
+            stale = [k for k, ts in store.items() if (now_m - ts) > ttl_sec]
+            for k in stale[:1500]:
+                store.pop(k, None)
+        last_ts = store.get(key)
+        if last_ts is not None and (now_m - last_ts) < ttl_sec:
+            return False
+        store[key] = now_m
+        return True
+
 
 def _clean_token(raw_token):
     token = str(raw_token or '').strip().strip('"').strip("'")
@@ -209,13 +228,15 @@ def edit_telegram_message(bot_token, chat_id, message_id, html_text, reply_marku
     return False
 
 
-def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_btn=True):
-    """Construye los botones interactivos (Ver Evidencia, Descartar y Bloquear con duraciones 24h / 7d / Permanente)."""
+def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_btn=True, include_back_btn=False):
+    """Construye los botones interactivos (Ver Evidencia / Volver, Descartar y Bloquear con duraciones 24h / 7d / Permanente)."""
     rows = []
     if can_manage_bans:
         row1 = []
         if include_info_btn:
-            row1.append({'text': '🔎 Ver Evidencia', 'callback_data': f'cand:info:{candidate_id}'})
+            row1.append({'text': '🔎 Ver Ataque Completo', 'callback_data': f'cand:info:{candidate_id}'})
+        elif include_back_btn:
+            row1.append({'text': '⬅️ Volver al Resumen', 'callback_data': f'cand:summary:{candidate_id}'})
         row1.append({'text': '🗑️ Descartar', 'callback_data': f'cand:dismiss:{candidate_id}'})
         rows.append(row1)
         rows.append([
@@ -225,7 +246,11 @@ def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_bt
         ])
     elif include_info_btn:
         rows.append([
-            {'text': '🔎 Ver Evidencia', 'callback_data': f'cand:info:{candidate_id}'},
+            {'text': '🔎 Ver Ataque Completo', 'callback_data': f'cand:info:{candidate_id}'},
+        ])
+    elif include_back_btn:
+        rows.append([
+            {'text': '⬅️ Volver al Resumen', 'callback_data': f'cand:summary:{candidate_id}'},
         ])
     return {'inline_keyboard': rows} if rows else None
 
@@ -503,6 +528,10 @@ def _dispatch_batch_worker(bot_token, targets, html_text, plain_text, config_id=
 
     try:
         for idx, tgt in enumerate(targets):
+            if candidate_id and TelegramCandidateMessage.objects.filter(
+                candidate_id=candidate_id, chat_id=str(tgt['chat_id'])
+            ).exists():
+                continue
             if idx > 0:
                 time.sleep(0.05)
             ok, err_msg, msg_id = _post_telegram_message(
@@ -602,6 +631,10 @@ def send_telegram_alert(title, message, severity='HIGH', event_type='general'):
         if not targets:
             return False
 
+        dedup_key = (str(event_type or 'general'), str(title or '')[:80], str(message or '')[:160])
+        if not _claim_dedup_slot(_TG_ALERT_DEDUP, dedup_key, ttl_sec=15.0):
+            return False
+
         html_text, plain_text = _format_alert_messages(title, message, severity=severity)
         config_id = config.id if config else None
 
@@ -634,6 +667,16 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
             interactive = True
 
         if not is_enabled or not bot_token:
+            return False
+
+        # Deduplicación estricta: jamás enviar dos alertas seguidas para el mismo candidato o misma IP (< 120s)
+        cand_key = f"cand:{candidate.id}"
+        ip_key = f"ip:{str(candidate.client_ip).strip()}"
+        if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, cand_key, ttl_sec=300.0):
+            return False
+        if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, ip_key, ttl_sec=120.0):
+            return False
+        if TelegramCandidateMessage.objects.filter(candidate_id=candidate.id).exists():
             return False
 
         ensure_legacy_recipients_migrated(config)

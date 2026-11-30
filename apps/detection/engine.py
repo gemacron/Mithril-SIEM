@@ -11,6 +11,7 @@ from collections import deque
 from datetime import timedelta
 from django.utils import timezone
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import F
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
@@ -56,6 +57,7 @@ def _ensure_ws_worker():
 # Control de cadencia para sincronización retroactiva de candidatos a bloqueo
 _LAST_CANDIDATE_SYNC = {'ts': 0.0}
 _CANDIDATE_SYNC_LOCK = threading.Lock()
+_CANDIDATE_CREATE_LOCK = threading.Lock()
 
 # Contadores deslizantes en memoria RAM (cero SELECT COUNT(*) en PostgreSQL por petición)
 _MEM_WINDOW_LOCK = threading.Lock()
@@ -1324,15 +1326,26 @@ def ensure_ban_candidate_for_ip(target_ip, reputation=None, last_event=None, rea
         if is_cf and cf_node_ip:
             reason_text += f" (Vía Cloudflare Edge: {cf_node_ip})"
 
-    candidate, created = BanCandidate.objects.get_or_create(
-        client_ip=ip_clean,
-        status='PENDING',
-        defaults={
-            'accumulated_score': eff_score,
-            'suggested_reason': reason_text,
-            'trigger_event': last_event,
-        }
-    )
+    with _CANDIDATE_CREATE_LOCK:
+        existing_cands = list(
+            BanCandidate.objects.filter(client_ip=ip_clean, status='PENDING').order_by('id')[:10]
+        )
+        if existing_cands:
+            candidate = existing_cands[0]
+            created = False
+            # Auto-limpiar posibles duplicados históricos en estado PENDING para la misma IP
+            if len(existing_cands) > 1:
+                BanCandidate.objects.filter(id__in=[c.id for c in existing_cands[1:]]).delete()
+        else:
+            candidate = BanCandidate.objects.create(
+                client_ip=ip_clean,
+                status='PENDING',
+                accumulated_score=eff_score,
+                suggested_reason=reason_text,
+                trigger_event=last_event,
+            )
+            created = True
+
     if not created:
         update_f = []
         if eff_score > (candidate.accumulated_score or 0):
@@ -1347,13 +1360,19 @@ def ensure_ban_candidate_for_ip(target_ip, reputation=None, last_event=None, rea
         if update_f:
             candidate.save(update_fields=update_f)
     else:
-        send_telegram_candidate_alert(
-            candidate=candidate,
-            last_event=last_event,
-            is_cf=is_cf,
-            cf_node_ip=cf_node_ip,
-            country_name=country_name,
-            node_name=node_name,
+        # Enviar la alerta a Telegram SOLO después de confirmar el COMMIT en PostgreSQL
+        # (evita alertas fantasma o duplicadas si un lote atómico hace rollback y reintenta)
+        cand_id_snap = candidate.id
+        event_snap = last_event
+        transaction.on_commit(
+            lambda: send_telegram_candidate_alert(
+                candidate=candidate,
+                last_event=event_snap,
+                is_cf=is_cf,
+                cf_node_ip=cf_node_ip,
+                country_name=country_name,
+                node_name=node_name,
+            )
         )
     return candidate
 

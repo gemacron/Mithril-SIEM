@@ -2,6 +2,7 @@ import html
 import json
 import signal
 import time
+import urllib.parse
 import requests
 from datetime import timedelta
 from django.db import close_old_connections
@@ -124,7 +125,11 @@ def _format_duration_label(hours):
 
 
 def _build_forensic_dossier_html(candidate):
-    """Construye un reporte forense compacto con historial de eventos y últimas peticiones HTTP de la IP."""
+    """
+    Construye la vista forense COMPLETA del ataque (reconstrucción Raw HTTP, payload decodificado,
+    metadatos Cloudflare/GeoIP, reglas disparadas y últimas peticiones) para mostrar in-place
+    en el mismo mensaje de Telegram sin ensuciar el chat.
+    """
     ip_str = candidate.client_ip
     rep = IpReputation.objects.filter(client_ip=ip_str).first()
     events = list(
@@ -138,50 +143,98 @@ def _build_forensic_dossier_html(candidate):
         .order_by('-created_at')[:6]
     )
 
+    trigger_ev = candidate.trigger_event or (events[0] if events else None)
+    ev_details = trigger_ev.details if (trigger_ev and isinstance(trigger_ev.details, dict)) else {}
+    primary_log = logs[0] if logs else None
+
     status_map = {
         'PENDING': '⏳ PENDIENTE DE DECISIÓN',
         'APPROVED': '🛑 BLOQUEADO',
         'DISMISSED': '🗑️ DESCARTADO',
     }
     st_lbl = status_map.get(candidate.status, candidate.status)
-    country = (logs[0].country_name or logs[0].country_code) if logs else (rep.country_code if rep else 'Desconocido')
-    city = (logs[0].city if logs and logs[0].city and logs[0].city != '-' else '')
-    geo_str = f"{country} · {city}" if city and city != country else country
+    country = (
+        (primary_log.country_name or primary_log.country_code)
+        if primary_log
+        else (ev_details.get('country_name') or ev_details.get('country_code') or (rep.country_code if rep else 'Desconocido'))
+    )
+    city = (
+        primary_log.city
+        if (primary_log and primary_log.city and primary_log.city != '-')
+        else (ev_details.get('city') or '')
+    )
+    geo_str = f"{country} · {city}" if (city and city not in ('-', country)) else country
+    node_lbl = (
+        (trigger_ev.node.name if (trigger_ev and trigger_ev.node) else '')
+        or (primary_log.node.name if (primary_log and primary_log.node) else '')
+        or ev_details.get('node')
+        or 'Direct'
+    )
+
+    # Reconstrucción de la petición HTTP que detonó el ataque
+    req_method = (ev_details.get('http_method') or (primary_log.http_method if primary_log else 'GET')).upper()
+    req_uri = ev_details.get('uri') or (primary_log.uri if primary_log else '/')
+    req_query = ev_details.get('query_params') or ev_details.get('query') or (primary_log.query_params if primary_log else '')
+    req_status = ev_details.get('status_code') if ev_details.get('status_code') is not None else (primary_log.status_code if primary_log else '-')
+    req_ua = (ev_details.get('user_agent') or ev_details.get('agent') or (primary_log.user_agent if primary_log else '')).strip() or '(Sin User-Agent)'
+    req_ref = (ev_details.get('referer') or (primary_log.referer if primary_log else '')).strip()
+    req_hdrs = ev_details.get('headers') if isinstance(ev_details.get('headers'), dict) else (primary_log.raw_headers if (primary_log and isinstance(primary_log.raw_headers, dict)) else {})
+    req_host = str(req_hdrs.get('Host') or req_hdrs.get('host') or '').strip()
+    req_body = str(req_hdrs.get('body_snippet') or '').strip()
+    full_path = f"{req_uri}?{req_query}" if req_query else req_uri
+    try:
+        decoded_path = urllib.parse.unquote_plus(urllib.parse.unquote_plus(full_path))
+    except Exception:
+        decoded_path = full_path
+
+    raw_http_lines = [f"{req_method} {full_path[:220]} HTTP/1.1"]
+    if req_host:
+        raw_http_lines.append(f"Host: {req_host[:90]}")
+    raw_http_lines.append(f"User-Agent: {req_ua[:120]}")
+    if req_ref and req_ref != '-':
+        raw_http_lines.append(f"Referer: {req_ref[:110]}")
+    if ev_details.get('is_cloudflare') and ev_details.get('cloudflare_ip'):
+        raw_http_lines.append(f"CF-Edge: {ev_details.get('cloudflare_ip')} | Ray: {ev_details.get('cf_ray') or '-'}")
+    raw_http_lines.append(f"HTTP Response: {req_status}")
+    if req_body:
+        raw_http_lines.append(f"Body: {req_body[:180]}")
 
     lines = [
-        f"🔎 <b>DOSSIER FORENSE — Candidato #{candidate.id}</b>",
+        f"🔎 <b>DETALLE COMPLETO DEL ATAQUE — Candidato #{candidate.id}</b>",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"🌐 <b>IP:</b> <code>{html.escape(str(ip_str))}</code> ({html.escape(str(geo_str))})",
-        f"📊 <b>Score:</b> <code>{candidate.accumulated_score}/100</code> · <b>Infracciones:</b> <code>{rep.total_violations if rep else len(events)}</code>",
+        f"🌐 <b>IP Atacante:</b> <code>{html.escape(str(ip_str))}</code> ({html.escape(str(geo_str))})",
+        f"📡 <b>Proxy:</b> {html.escape(str(node_lbl))} · <b>Score:</b> <code>{candidate.accumulated_score}/100</code> · <b>Infracciones:</b> <code>{rep.total_violations if rep else len(events)}</code>",
         f"📌 <b>Estado:</b> {st_lbl}",
+        "",
+        "<b>📥 Petición HTTP Capturada:</b>",
+        f"<pre>{html.escape(chr(10).join(raw_http_lines))}</pre>",
     ]
 
+    if decoded_path != full_path:
+        lines.append(f"🔓 <b>Payload Decodificado:</b> <code>{html.escape(decoded_path[:220])}</code>")
+
     if events:
-        lines.append("\n<b>🚨 Últimas Reglas Disparadas:</b>")
+        lines.append("\n<b>🚨 Reglas Detonadas:</b>")
         for ev in events:
             ts = timezone.localtime(ev.created_at).strftime('%H:%M:%S')
             rcode = ev.rule.code if ev.rule else 'HEURÍSTICA'
-            payload = (ev.matched_payload or '')[:110]
+            payload = (ev.matched_payload or '')[:115]
             lines.append(f"• <code>{ts}</code> <b>[{html.escape(rcode)}]</b> {html.escape(payload)}")
 
     if logs:
-        lines.append("\n<b>📡 Últimas Peticiones HTTP:</b>")
-        for lg in logs:
+        lines.append("\n<b>📋 Últimas Peticiones de esta IP:</b>")
+        for lg in logs[:5]:
             ts = timezone.localtime(lg.created_at).strftime('%H:%M:%S')
             q = f"?{lg.query_params}" if lg.query_params else ""
-            path = f"{lg.uri}{q}"[:85]
-            ua = (lg.user_agent or '').strip()[:36] or '(Sin UA)'
-            node_lbl = lg.node.name if lg.node else 'Direct'
+            path = f"{lg.uri}{q}"[:75]
             lines.append(
-                f"• <code>{ts}</code> [{html.escape(node_lbl)}] <code>{html.escape(lg.http_method)} {lg.status_code} {html.escape(path)}</code> · <i>{html.escape(ua)}</i>"
+                f"• <code>{ts}</code> <code>{html.escape(lg.http_method)} {lg.status_code} {html.escape(path)}</code>"
             )
-    else:
-        lines.append("\n<i>Sin logs recientes en TrafficLog para esta IP.</i>")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     if candidate.status == 'PENDING':
-        lines.append("👇 Puedes bloquear o descartar directamente desde aquí:")
-    return "\n".join(lines)
+        lines.append("👇 Decide abajo o vuelve al resumen:")
+    return "\n".join(lines)[:3950]
 
 
 def _handle_callback_query(bot_token, cq):
@@ -210,7 +263,7 @@ def _handle_callback_query(bot_token, cq):
 
     parts = data.split(':')
 
-    # 1. VER EVIDENCIA FORENSE
+    # 1. VER ATAQUE COMPLETO (EDITA EL MISMO MENSAJE IN-PLACE SIN GENERAR MENSAJES NUEVOS EN EL CHAT)
     if len(parts) == 3 and parts[0] == 'cand' and parts[1] == 'info':
         try:
             cand_id = int(parts[2])
@@ -225,29 +278,68 @@ def _handle_callback_query(bot_token, cq):
 
         dossier_html = _build_forensic_dossier_html(candidate)
         markup = (
-            build_candidate_keyboard(candidate.id, can_manage_bans=can_manage, include_info_btn=False)
+            build_candidate_keyboard(candidate.id, can_manage_bans=can_manage, include_info_btn=False, include_back_btn=True)
             if candidate.status == 'PENDING'
             else None
         )
-        ok, _, new_msg_id = _post_telegram_message(
-            bot_token=bot_token,
-            chat_id=chat_id,
-            html_text=dossier_html,
-            plain_text=f"Dossier Forense Candidato #{candidate.id} - IP {candidate.client_ip}",
-            thread_id=thread_id,
-            reply_markup=markup,
+        edited = False
+        if message_id:
+            edited = edit_telegram_message(
+                bot_token=bot_token,
+                chat_id=chat_id,
+                message_id=int(message_id),
+                html_text=dossier_html,
+                reply_markup=markup,
+            )
+        if not edited:
+            ok, _, new_msg_id = _post_telegram_message(
+                bot_token=bot_token,
+                chat_id=chat_id,
+                html_text=dossier_html,
+                plain_text=f"Detalle Completo Candidato #{candidate.id} - IP {candidate.client_ip}",
+                thread_id=thread_id,
+                reply_markup=markup,
+            )
+            if ok and new_msg_id and candidate.status == 'PENDING':
+                try:
+                    TelegramCandidateMessage.objects.update_or_create(
+                        candidate_id=candidate.id,
+                        chat_id=chat_id,
+                        message_id=int(new_msg_id),
+                        defaults={'rendered_html': dossier_html},
+                    )
+                except Exception:
+                    pass
+        _answer_callback_query(bot_token, cq_id, "🔎 Vista forense completa desplegada.")
+        return
+
+    # 1B. VOLVER AL RESUMEN COMPACTO IN-PLACE
+    if len(parts) == 3 and parts[0] == 'cand' and parts[1] == 'summary':
+        try:
+            cand_id = int(parts[2])
+        except ValueError:
+            _answer_callback_query(bot_token, cq_id, "Candidato inválido.")
+            return
+
+        candidate = BanCandidate.objects.select_related('trigger_event', 'trigger_event__rule', 'trigger_event__node').filter(id=cand_id).first()
+        if not candidate:
+            _answer_callback_query(bot_token, cq_id, "Candidato no encontrado.", show_alert=True)
+            return
+
+        ev = candidate.trigger_event
+        ev_details = ev.details if (ev and isinstance(ev.details, dict)) else {}
+        summary_html, _, _ = build_candidate_alert_html(
+            candidate=candidate,
+            last_event=ev,
+            is_cf=bool(ev_details.get('is_cloudflare')),
+            cf_node_ip=ev_details.get('cloudflare_ip', ''),
+            country_name=ev_details.get('country_name', ''),
+            node_name=ev.node.name if (ev and ev.node) else ev_details.get('node', ''),
         )
-        if ok and new_msg_id and candidate.status == 'PENDING':
-            try:
-                TelegramCandidateMessage.objects.update_or_create(
-                    candidate_id=candidate.id,
-                    chat_id=chat_id,
-                    message_id=int(new_msg_id),
-                    defaults={'rendered_html': dossier_html},
-                )
-            except Exception:
-                pass
-        _answer_callback_query(bot_token, cq_id, "🔎 Evidencia forense enviada.")
+        markup = build_candidate_keyboard(candidate.id, can_manage_bans=can_manage) if candidate.status == 'PENDING' else None
+        if message_id:
+            edit_telegram_message(bot_token, chat_id, int(message_id), summary_html, reply_markup=markup)
+        _answer_callback_query(bot_token, cq_id, "⬅️ Vista resumida.")
         return
 
     # 2. APROBAR BLOQUEO CON DURACIÓN (24h / 7d / Permanente)

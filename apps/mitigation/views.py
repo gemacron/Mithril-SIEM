@@ -357,25 +357,29 @@ def approve_candidate_view(request, candidate_id):
         ip_address=request.META.get('REMOTE_ADDR')
     )
 
-    # 6. Notificar a Telegram y sincronizar botones del candidato en todos los chats
+    # 6. Notificar a Telegram y sincronizar botones del candidato en todos los chats (sin duplicar mensajes)
     dur_lbl = 'Permanente' if not expires_at else f'{duration_hours} horas'
-    sync_candidate_telegram_messages(
-        candidate.id,
-        f"✅ <b>BLOQUEADO ({html.escape(dur_lbl)})</b> desde Panel Web por <b>{html.escape(request.user.username)}</b>",
-        reply_markup=build_revoke_keyboard(ban.id),
-    )
-    send_telegram_alert(
-        title="🛑 Bloqueo de IP Aprobado por Operador",
-        message=(
-            f"IP: {ip_str}\n"
-            f"Operador: {request.user.username}\n"
-            f"Duración: {dur_lbl}\n"
-            f"Motivo: {candidate.suggested_reason}\n"
-            f"Distribuyendo orden de bloqueo a {active_nodes.count()} proxies Nginx..."
-        ),
-        severity='HIGH',
-        event_type='ban_action',
-    )
+    from apps.notifications.models import TelegramCandidateMessage
+    had_candidate_msg = TelegramCandidateMessage.objects.filter(candidate_id=candidate.id).exists()
+    if had_candidate_msg:
+        sync_candidate_telegram_messages(
+            candidate.id,
+            f"✅ <b>BLOQUEADO ({html.escape(dur_lbl)})</b> desde Panel Web por <b>{html.escape(request.user.username)}</b>",
+            reply_markup=build_revoke_keyboard(ban.id),
+        )
+    else:
+        send_telegram_alert(
+            title="🛑 Bloqueo de IP Aprobado por Operador",
+            message=(
+                f"IP: {ip_str}\n"
+                f"Operador: {request.user.username}\n"
+                f"Duración: {dur_lbl}\n"
+                f"Motivo: {candidate.suggested_reason}\n"
+                f"Distribuyendo orden de bloqueo a {active_nodes.count()} proxies Nginx..."
+            ),
+            severity='HIGH',
+            event_type='ban_action',
+        )
 
     if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
         return JsonResponse({'status': 'ok', 'action': 'approved', 'client_ip': ip_str})
