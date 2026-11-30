@@ -1,0 +1,472 @@
+{% extends 'base.html' %}
+
+{% block title %}Informes Históricos (Mensual / Anual){% endblock %}
+
+{% block content %}
+<div style="display: flex; flex-direction: column; gap: 1.25rem;">
+
+  <!-- Encabezado -->
+  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+    <div>
+      <h1 style="font-size: 1.35rem; font-weight: 800; color: var(--text-main); display: flex; align-items: center; gap: 0.5rem;">
+        <span>📊</span> INFORMES HISTÓRICOS RELACIONALES (DATA WAREHOUSE)
+      </h1>
+      <p style="color: var(--text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
+        Estadísticas consolidadas diariamente a las 00:05 en esquema relacional normalizado para reportes mensuales, trimestrales y anuales sin saturar PostgreSQL.
+      </p>
+    </div>
+
+    <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
+      <a href="{% url 'reports:index' %}" class="btn btn-dim">← Explorador del Día y Auditoría</a>
+      <a href="{% url 'reports:export_csv' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-dim">
+        📄 Exportar Serie (CSV)
+      </a>
+      <a href="{% url 'reports:export_json' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">
+        📦 Exportar Informe Completo (JSON)
+      </a>
+    </div>
+  </div>
+
+  <!-- Barra de Filtros de Periodo -->
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title"><span>🗓️</span> PARÁMETROS DEL INFORME — <span style="color: var(--neon-cyan);">{{ period_label }}</span></div>
+      <span class="badge safe">{{ kpis.days_with_data }} DÍA(S) CONSOLIDADOS EN EL PERIODO</span>
+    </div>
+    <div class="panel-body">
+      <form method="GET" style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end;">
+        <div class="form-group" style="margin-bottom: 0; min-width: 170px;">
+          <label class="form-label" for="periodSelect">Tipo de Informe</label>
+          <select id="periodSelect" name="period" class="form-input" onchange="updatePeriodControls()">
+            <option value="daily" {% if period == 'daily' %}selected{% endif %}>Diario (Últimos 30 días)</option>
+            <option value="monthly" {% if period == 'monthly' %}selected{% endif %}>Mensual</option>
+            <option value="quarterly" {% if period == 'quarterly' %}selected{% endif %}>Trimestral (Q1–Q4)</option>
+            <option value="annual" {% if period == 'annual' %}selected{% endif %}>Anual (Mes a Mes)</option>
+            <option value="custom" {% if period == 'custom' %}selected{% endif %}>Rango Personalizado</option>
+          </select>
+        </div>
+
+        <div id="ctrlYear" class="form-group" style="margin-bottom: 0; min-width: 110px;">
+          <label class="form-label" for="yearSelect">Año</label>
+          <select id="yearSelect" name="year" class="form-input">
+            {% for yr in available_years %}
+              <option value="{{ yr }}" {% if yr == sel_year %}selected{% endif %}>{{ yr }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div id="ctrlMonth" class="form-group" style="margin-bottom: 0; min-width: 145px;">
+          <label class="form-label" for="monthSelect">Mes</label>
+          <select id="monthSelect" name="month" class="form-input">
+            {% for m_num, m_lbl in month_choices %}
+              <option value="{{ m_num }}" {% if m_num == sel_month %}selected{% endif %}>{{ m_lbl }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div id="ctrlQuarter" class="form-group" style="margin-bottom: 0; min-width: 155px;">
+          <label class="form-label" for="quarterSelect">Trimestre</label>
+          <select id="quarterSelect" name="quarter" class="form-input">
+            {% for q_num, q_lbl in quarter_choices %}
+              <option value="{{ q_num }}" {% if q_num == sel_quarter %}selected{% endif %}>{{ q_lbl }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div id="ctrlCustomFrom" class="form-group" style="margin-bottom: 0; min-width: 150px;">
+          <label class="form-label" for="dateFrom">Desde</label>
+          <input type="date" id="dateFrom" name="date_from" value="{{ date_from }}" class="form-input">
+        </div>
+
+        <div id="ctrlCustomTo" class="form-group" style="margin-bottom: 0; min-width: 150px;">
+          <label class="form-label" for="dateTo">Hasta</label>
+          <input type="date" id="dateTo" name="date_to" value="{{ date_to }}" class="form-input">
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0; min-width: 185px;">
+          <label class="form-label" for="proxySelect">Nodo Proxy</label>
+          <select id="proxySelect" name="proxy_id" class="form-input">
+            <option value="">Todos los Proxies</option>
+            {% for p in available_proxies %}
+              <option value="{{ p.id }}" {% if sel_proxy_id == p.id|stringformat:"s" %}selected{% endif %}>{{ p.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <button type="submit" class="btn btn-cyan">🔍 Generar Informe</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Tarjetas KPI del Periodo -->
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.9rem;">
+    <div class="panel" style="padding: 1rem;">
+      <div style="font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;">Total Peticiones</div>
+      <div style="font-size: 1.45rem; font-weight: 800; color: var(--neon-cyan); font-family: var(--font-mono); margin-top: 0.25rem;">{{ kpis.total_requests }}</div>
+      <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 0.2rem;">Volumen: {{ kpis.total_bytes_human }}</div>
+    </div>
+
+    <div class="panel" style="padding: 1rem;">
+      <div style="font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;">Incidentes Seguridad</div>
+      <div style="font-size: 1.45rem; font-weight: 800; color: var(--neon-crimson); font-family: var(--font-mono); margin-top: 0.25rem;">{{ kpis.sec_events }}</div>
+      <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 0.2rem;">Peticiones amenaza: {{ kpis.threat_reqs }}</div>
+    </div>
+
+    <div class="panel" style="padding: 1rem;">
+      <div style="font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;">Bloqueos / Repelidos</div>
+      <div style="font-size: 1.45rem; font-weight: 800; color: var(--neon-amber); font-family: var(--font-mono); margin-top: 0.25rem;">{{ kpis.bans_created }}</div>
+      <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 0.2rem;">Firewall repelió: {{ kpis.blocked_hits }}</div>
+    </div>
+
+    <div class="panel" style="padding: 1rem;">
+      <div style="font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;">Errores HTTP (4xx / 5xx)</div>
+      <div style="font-size: 1.45rem; font-weight: 800; color: #f87171; font-family: var(--font-mono); margin-top: 0.25rem;">{{ kpis.errors_4xx_5xx }}</div>
+      <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 0.2rem;">4xx: {{ kpis.s4xx }} · 5xx: {{ kpis.s5xx }}</div>
+    </div>
+
+    <div class="panel" style="padding: 1rem;">
+      <div style="font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;">Origen de Tráfico</div>
+      <div style="font-size: 0.85rem; font-weight: 700; color: var(--neon-emerald); font-family: var(--font-mono); margin-top: 0.3rem;">
+        ☁️ CF: {{ kpis.cf_reqs }}<br>
+        🌐 Directo: {{ kpis.direct_reqs }} · 🏠 LAN: {{ kpis.lan_reqs }}
+      </div>
+    </div>
+
+    <div class="panel" style="padding: 1rem;">
+      <div style="font-size: 0.7rem; color: var(--text-dim); text-transform: uppercase;">Latencia Media / Máx</div>
+      <div style="font-size: 1.35rem; font-weight: 800; color: var(--text-main); font-family: var(--font-mono); margin-top: 0.25rem;">{{ kpis.avg_latency }} ms</div>
+      <div style="font-size: 0.72rem; color: var(--text-dim); margin-top: 0.2rem;">Pico máx: {{ kpis.max_latency }} ms</div>
+    </div>
+  </div>
+
+  <!-- Serie Temporal + Distribución Horaria -->
+  <div style="display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 1.25rem;">
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><span>📈</span> EVOLUCIÓN TEMPORAL ({{ period|upper }})</div>
+      </div>
+      <div class="panel-body" style="padding: 0; max-height: 360px; overflow-y: auto;">
+        <table class="terminal-table">
+          <thead>
+            <tr>
+              <th>Fecha / Mes</th>
+              <th>Peticiones</th>
+              <th>Volumen</th>
+              <th>Errores</th>
+              <th>Incidentes</th>
+              <th>Bloqueos</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in time_series %}
+            <tr>
+              <td style="white-space: nowrap; color: var(--neon-cyan); font-weight: 700;">{{ row.label }}</td>
+              <td style="min-width: 180px;">
+                <div style="display: flex; align-items: center; gap: 0.5rem;">
+                  <div style="flex: 1; background: rgba(30, 41, 59, 0.7); height: 8px; border-radius: 4px; overflow: hidden;">
+                    <div style="width: {{ row.pct_bar }}%; height: 100%; background: linear-gradient(90deg, #00e5ff, #00e676);"></div>
+                  </div>
+                  <span style="min-width: 68px; text-align: right;">{{ row.reqs }}</span>
+                </div>
+              </td>
+              <td style="color: var(--text-dim);">{{ row.bytes_human }}</td>
+              <td style="color: var(--neon-amber);">{{ row.errs }}</td>
+              <td style="color: {% if row.events > 0 %}var(--neon-crimson){% else %}var(--text-dim){% endif %}; font-weight: 700;">{{ row.events }}</td>
+              <td style="color: var(--neon-emerald);">{{ row.bans }}</td>
+            </tr>
+            {% empty %}
+            <tr>
+              <td colspan="6" style="text-align: center; color: var(--text-dim); padding: 2rem;">
+                Sin datos consolidados para este periodo todavía. Ejecuta el cierre nocturno o el botón de consolidación abajo.
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><span>🕒</span> DISTRIBUCIÓN HORARIA AGREGADA (00h–23h)</div>
+      </div>
+      <div class="panel-body" style="padding: 0.75rem 1rem; max-height: 360px; overflow-y: auto;">
+        {% for h in hourly_series %}
+        <div style="display: flex; align-items: center; gap: 0.55rem; margin-bottom: 0.35rem; font-family: var(--font-mono); font-size: 0.73rem;">
+          <span style="width: 44px; color: var(--text-dim);">{{ h.label }}</span>
+          <div style="flex: 1; background: rgba(30, 41, 59, 0.65); height: 10px; border-radius: 3px; overflow: hidden;">
+            <div style="width: {{ h.pct_bar }}%; height: 100%; background: {% if h.threats > 0 %}linear-gradient(90deg, #00e5ff, #ff3366){% else %}var(--neon-cyan){% endif %};"></div>
+          </div>
+          <span style="width: 68px; text-align: right; color: var(--text-main);">{{ h.reqs }}</span>
+          {% if h.threats > 0 %}
+            <span style="width: 48px; text-align: right; color: var(--neon-crimson);">🚨{{ h.threats }}</span>
+          {% else %}
+            <span style="width: 48px; text-align: right; color: var(--text-dim);">-</span>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Desglose por Proxy -->
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title"><span>📡</span> DESGLOSE POR NODO PROXY (DimProxy)</div>
+    </div>
+    <div class="panel-body" style="padding: 0; overflow-x: auto;">
+      <table class="terminal-table">
+        <thead>
+          <tr>
+            <th>Proxy</th>
+            <th>Peticiones</th>
+            <th>Volumen</th>
+            <th>Latencia Media</th>
+            <th>2xx</th>
+            <th>4xx / 5xx</th>
+            <th>CF / Directo / LAN</th>
+            <th>Incidentes</th>
+            <th>Repelidos FW</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in by_proxy %}
+          <tr>
+            <td><strong>{{ p.proxy__name }}</strong> <span style="color: var(--text-dim); font-size: 0.72rem;">{{ p.proxy__ip_address }}</span></td>
+            <td style="color: var(--neon-cyan); font-weight: 700;">{{ p.reqs }}</td>
+            <td>{{ p.bytes_human }}</td>
+            <td>{{ p.avg_lat }} ms</td>
+            <td style="color: var(--neon-emerald);">{{ p.s2xx }}</td>
+            <td style="color: var(--neon-amber);">{{ p.s4xx }} / {{ p.s5xx }}</td>
+            <td style="font-size: 0.72rem; color: var(--text-muted);">{{ p.cf_reqs }} / {{ p.direct_reqs }} / {{ p.lan_reqs }}</td>
+            <td style="color: var(--neon-crimson); font-weight: 700;">{{ p.events }}</td>
+            <td style="color: var(--neon-emerald);">{{ p.blocked_hits }}</td>
+          </tr>
+          {% empty %}
+          <tr><td colspan="9" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">Sin registros por proxy en este periodo.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Top Países y Top Reglas -->
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem;">
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><span>🌍</span> TOP PAÍSES / ORÍGENES (DimCountry)</div>
+      </div>
+      <div class="panel-body" style="padding: 0;">
+        <table class="terminal-table">
+          <thead>
+            <tr>
+              <th>País</th>
+              <th>Peticiones</th>
+              <th>Amenazas</th>
+              <th>Volumen</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for c in top_countries %}
+            <tr>
+              <td><span class="badge low">{{ c.country__code }}</span> {{ c.country__name }}</td>
+              <td style="color: var(--neon-cyan);">{{ c.reqs }}</td>
+              <td style="color: {% if c.threats > 0 %}var(--neon-crimson){% else %}var(--text-dim){% endif %};">{{ c.threats }}</td>
+              <td style="color: var(--text-dim);">{{ c.bytes_human }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="4" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">Sin datos geográficos en este periodo.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><span>🎯</span> TOP REGLAS DE SEGURIDAD (DimSecurityRule)</div>
+      </div>
+      <div class="panel-body" style="padding: 0;">
+        <table class="terminal-table">
+          <thead>
+            <tr>
+              <th>Regla</th>
+              <th>Severidad</th>
+              <th>Eventos</th>
+              <th>Atacantes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for r in top_rules %}
+            <tr>
+              <td>
+                <code style="color: var(--neon-cyan);">{{ r.rule_dim__code }}</code><br>
+                <span style="font-size: 0.72rem; color: var(--text-muted);">{{ r.rule_dim__name }}</span>
+              </td>
+              <td><span class="badge {% if r.severity == 'CRITICAL' %}critical{% elif r.severity == 'HIGH' %}high{% else %}medium{% endif %}">{{ r.severity }}</span></td>
+              <td style="color: var(--neon-crimson); font-weight: 700;">{{ r.events }}</td>
+              <td>{{ r.attackers }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="4" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">Sin reglas disparadas en este periodo.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top Atacantes y Top Rutas URI -->
+  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem;">
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><span>🚨</span> TOP IPs ATACANTES / RUIDOSAS DEL PERIODO</div>
+      </div>
+      <div class="panel-body" style="padding: 0;">
+        <table class="terminal-table">
+          <thead>
+            <tr>
+              <th>IP / País</th>
+              <th>Eventos</th>
+              <th>Errores</th>
+              <th>Peticiones</th>
+              <th>Estado</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for a in top_attackers %}
+            <tr>
+              <td>
+                <code style="color: var(--neon-cyan);">{{ a.client_ip }}</code>
+                <span style="color: var(--text-dim); font-size: 0.72rem;">({{ a.country__code|default:"XX" }})</span>
+              </td>
+              <td style="color: var(--neon-crimson); font-weight: 700;">{{ a.events }}</td>
+              <td style="color: var(--neon-amber);">{{ a.errs }}</td>
+              <td>{{ a.reqs }}</td>
+              <td>
+                {% if a.banned_days > 0 %}
+                  <span class="badge critical">BLOQUEADA</span>
+                {% else %}
+                  <span class="badge low">{{ a.days_seen }}d</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="5" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">Sin datos de atacantes en este periodo.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><span>🔗</span> TOP RUTAS URI CONSULTADAS / ATACADAS</div>
+      </div>
+      <div class="panel-body" style="padding: 0;">
+        <table class="terminal-table">
+          <thead>
+            <tr>
+              <th>Método / Ruta URI</th>
+              <th>Proxy</th>
+              <th>Amenazas</th>
+              <th>Peticiones</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in top_uris %}
+            <tr>
+              <td style="max-width: 300px; word-break: break-all;">
+                <span style="color: var(--neon-cyan); font-weight: 700;">{{ u.http_method }}</span>
+                <code style="font-size: 0.73rem;">{{ u.uri_path }}</code>
+              </td>
+              <td style="color: var(--text-dim); font-size: 0.72rem;">{{ u.proxy__name }}</td>
+              <td style="color: {% if u.threats > 0 %}var(--neon-crimson){% else %}var(--text-dim){% endif %};">{{ u.threats }}</td>
+              <td>{{ u.reqs }}</td>
+            </tr>
+            {% empty %}
+            <tr><td colspan="4" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">Sin rutas registradas en este periodo.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Control del Servicio Paralelo Nocturno (DailyRollupBatch) -->
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title"><span>⚙️</span> AUDITORÍA DEL SERVICIO PARALELO NOCTURNO (00:05 · Celery Beat)</div>
+      <form method="POST" action="{% url 'reports:trigger_rollup' %}" style="display: flex; align-items: center; gap: 0.6rem; margin: 0;">
+        {% csrf_token %}
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.73rem; color: var(--text-muted); cursor: pointer;">
+          <input type="checkbox" name="include_today">
+          <span>Incluir vista previa de hoy (sin purgar hoy)</span>
+        </label>
+        <button type="submit" class="btn btn-cyan" style="padding: 0.3rem 0.7rem; font-size: 0.75rem;">
+          ⚡ Consolidar Pendientes Ahora
+        </button>
+      </form>
+    </div>
+    <div class="panel-body" style="padding: 0;">
+      <table class="terminal-table">
+        <thead>
+          <tr>
+            <th>Día Calendario</th>
+            <th>Estado ETL</th>
+            <th>Crudos Procesados</th>
+            <th>Crudos Purgados</th>
+            <th>Hechos Guardados</th>
+            <th>Duración</th>
+            <th>Origen</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for b in recent_batches %}
+          <tr>
+            <td style="color: var(--neon-cyan); font-weight: 700;">{{ b.calendar_day_id|date:"Y-m-d" }}</td>
+            <td>
+              {% if b.status == 'PURGED' %}
+                <span class="badge safe">✅ Consolidado y Purgado</span>
+              {% elif b.status == 'COMPLETED' %}
+                <span class="badge low">📊 Consolidado</span>
+              {% elif b.status == 'RUNNING' %}
+                <span class="badge medium">⏳ En Ejecución</span>
+              {% elif b.status == 'FAILED' %}
+                <span class="badge critical" title="{{ b.error_message }}">❌ Error</span>
+              {% else %}
+                <span class="badge medium">{{ b.status }}</span>
+              {% endif %}
+            </td>
+            <td>{{ b.raw_rows_processed }}</td>
+            <td style="color: var(--neon-emerald);">{{ b.raw_rows_purged }}</td>
+            <td>{{ b.facts_generated }}</td>
+            <td style="color: var(--text-dim);">{{ b.duration_seconds|floatformat:2 }}s</td>
+            <td style="color: var(--text-dim); font-size: 0.72rem;">{{ b.triggered_by }}</td>
+          </tr>
+          {% empty %}
+          <tr>
+            <td colspan="7" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">
+              Aún no se ejecutó ningún cierre nocturno. El servicio corre automáticamente a las 00:05 o puedes lanzarlo ahora con el botón superior.
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+</div>
+
+<script>
+function updatePeriodControls() {
+  const p = document.getElementById('periodSelect').value;
+  document.getElementById('ctrlYear').style.display = (p === 'monthly' || p === 'quarterly' || p === 'annual') ? '' : 'none';
+  document.getElementById('ctrlMonth').style.display = (p === 'monthly') ? '' : 'none';
+  document.getElementById('ctrlQuarter').style.display = (p === 'quarterly') ? '' : 'none';
+  document.getElementById('ctrlCustomFrom').style.display = (p === 'custom') ? '' : 'none';
+  document.getElementById('ctrlCustomTo').style.display = (p === 'custom') ? '' : 'none';
+}
+updatePeriodControls();
+</script>
+{% endblock %}

@@ -277,8 +277,30 @@ CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
+CELERY_ENABLE_UTC = False
+
+try:
+    from celery.schedules import crontab
+    CELERY_BEAT_SCHEDULE = {
+        # Servicio paralelo de medianoche (00:05 hora local): consolida el día cerrado y purga TrafficLog crudo
+        'mithril-midnight-daily-rollup': {
+            'task': 'apps.reports.tasks.run_midnight_daily_rollup_task',
+            'schedule': crontab(hour=0, minute=5),
+            'kwargs': {'triggered_by': 'celery_beat_midnight', 'purge_raw': True},
+        },
+        # Verificación de respaldo (03:30 hora local): cubre cualquier día pendiente si el servidor estuvo apagado a medianoche
+        'mithril-catchup-daily-rollup': {
+            'task': 'apps.reports.tasks.run_midnight_daily_rollup_task',
+            'schedule': crontab(hour=3, minute=30),
+            'kwargs': {'triggered_by': 'celery_beat_catchup', 'purge_raw': True},
+        },
+    }
+except ImportError:
+    CELERY_BEAT_SCHEDULE = {}
 
 # Mithril SIEM Parameters
 MITHRIL_BAN_CANDIDATE_THRESHOLD = int(os.getenv('MITHRIL_BAN_CANDIDATE_THRESHOLD', 80))
 MITHRIL_ANOMALY_WINDOW_SECONDS = int(os.getenv('MITHRIL_ANOMALY_WINDOW_SECONDS', 600))
 MITHRIL_DEFAULT_BAN_HOURS = int(os.getenv('MITHRIL_DEFAULT_BAN_HOURS', 24))
+# Días adicionales de tráfico crudo a conservar además del día en curso (0 = conservar solo hoy y purgar días cerrados)
+MITHRIL_RAW_RETENTION_DAYS = int(os.getenv('MITHRIL_RAW_RETENTION_DAYS', 0))

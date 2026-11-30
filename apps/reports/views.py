@@ -1,12 +1,372 @@
 import csv
 import json
-from django.shortcuts import render
+from datetime import date, timedelta
+from django.shortcuts import render, redirect
+from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db.models import Sum, Avg, Max, Count, Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
-from .models import AuditTrail
+from .models import (
+    AuditTrail,
+    DimCalendarDay,
+    DimProxy,
+    DailyRollupBatch,
+    DailyNodeTrafficFact,
+    DailyHourlyTrafficFact,
+    DailyCountryTrafficFact,
+    DailySecurityRuleFact,
+    DailyTopAttackerFact,
+    DailyTopUriFact,
+)
 from apps.detection.models import SecurityEvent, TrafficLog
 from apps.detection.engine import extract_log_ip_meta, resolve_geoip
+
+
+MONTH_NAMES_ES = [
+    (1, 'Enero'), (2, 'Febrero'), (3, 'Marzo'), (4, 'Abril'),
+    (5, 'Mayo'), (6, 'Junio'), (7, 'Julio'), (8, 'Agosto'),
+    (9, 'Septiembre'), (10, 'Octubre'), (11, 'Noviembre'), (12, 'Diciembre'),
+]
+MONTH_NAME_MAP = dict(MONTH_NAMES_ES)
+
+
+def _format_bytes(num_bytes):
+    val = float(num_bytes or 0)
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if val < 1024.0 or unit == 'TB':
+            return f"{val:.2f} {unit}" if unit != 'B' else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def _build_historical_query_context(request):
+    """
+    Construye el contexto analítico completo para informes Diarios, Mensuales, Trimestrales,
+    Anuales o por Rango consultando ÚNICAMENTE las tablas relacionales del Data Warehouse.
+    """
+    today_local = timezone.localdate()
+    period = request.GET.get('period', 'monthly').strip().lower()
+    if period not in ('daily', 'monthly', 'quarterly', 'annual', 'custom'):
+        period = 'monthly'
+
+    try:
+        sel_year = int(request.GET.get('year', today_local.year))
+    except ValueError:
+        sel_year = today_local.year
+    try:
+        sel_month = max(1, min(12, int(request.GET.get('month', today_local.month))))
+    except ValueError:
+        sel_month = today_local.month
+    try:
+        sel_quarter = max(1, min(4, int(request.GET.get('quarter', ((today_local.month - 1) // 3) + 1))))
+    except ValueError:
+        sel_quarter = ((today_local.month - 1) // 3) + 1
+
+    sel_proxy_id = request.GET.get('proxy_id', '').strip()
+    raw_from = request.GET.get('date_from', '').strip()
+    raw_to = request.GET.get('date_to', '').strip()
+
+    cal_qs = DimCalendarDay.objects.all()
+    period_label = ''
+
+    if period == 'daily':
+        start_d = today_local - timedelta(days=30)
+        cal_qs = cal_qs.filter(date__gte=start_d, date__lte=today_local)
+        period_label = f"Últimos 30 días ({start_d.isoformat()} → {today_local.isoformat()})"
+    elif period == 'monthly':
+        cal_qs = cal_qs.filter(year=sel_year, month=sel_month)
+        period_label = f"{MONTH_NAME_MAP.get(sel_month, sel_month)} {sel_year}"
+    elif period == 'quarterly':
+        cal_qs = cal_qs.filter(year=sel_year, quarter=sel_quarter)
+        period_label = f"Trimestre Q{sel_quarter} · {sel_year}"
+    elif period == 'annual':
+        cal_qs = cal_qs.filter(year=sel_year)
+        period_label = f"Informe Anual {sel_year}"
+    else:
+        try:
+            d_from = date.fromisoformat(raw_from) if raw_from else (today_local - timedelta(days=30))
+        except ValueError:
+            d_from = today_local - timedelta(days=30)
+        try:
+            d_to = date.fromisoformat(raw_to) if raw_to else today_local
+        except ValueError:
+            d_to = today_local
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        raw_from, raw_to = d_from.isoformat(), d_to.isoformat()
+        cal_qs = cal_qs.filter(date__gte=d_from, date__lte=d_to)
+        period_label = f"Rango {raw_from} → {raw_to}"
+
+    day_dates = list(cal_qs.values_list('date', flat=True))
+    proxy_filter = {'proxy_id': int(sel_proxy_id)} if sel_proxy_id.isdigit() else {}
+
+    node_facts_qs = DailyNodeTrafficFact.objects.filter(calendar_day_id__in=day_dates, **proxy_filter)
+    hourly_facts_qs = DailyHourlyTrafficFact.objects.filter(calendar_day_id__in=day_dates, **proxy_filter)
+    country_facts_qs = DailyCountryTrafficFact.objects.filter(calendar_day_id__in=day_dates, **proxy_filter)
+    rule_facts_qs = DailySecurityRuleFact.objects.filter(calendar_day_id__in=day_dates, **proxy_filter)
+    attacker_facts_qs = DailyTopAttackerFact.objects.filter(calendar_day_id__in=day_dates)
+    uri_facts_qs = DailyTopUriFact.objects.filter(calendar_day_id__in=day_dates, **proxy_filter)
+
+    kpis_raw = node_facts_qs.aggregate(
+        total_requests=Sum('total_requests'),
+        total_bytes=Sum('total_bytes_sent'),
+        avg_latency=Avg('avg_latency_ms'),
+        max_latency=Max('max_latency_ms'),
+        s2xx=Sum('status_2xx'),
+        s3xx=Sum('status_3xx'),
+        s4xx=Sum('status_4xx'),
+        s5xx=Sum('status_5xx'),
+        cf_reqs=Sum('cloudflare_requests'),
+        direct_reqs=Sum('direct_public_requests'),
+        lan_reqs=Sum('lan_requests'),
+        threat_reqs=Sum('threat_requests'),
+        sec_events=Sum('security_events_count'),
+        ban_cands=Sum('ban_candidates_count'),
+        bans_created=Sum('bans_created_count'),
+        blocked_hits=Sum('blocked_attempts_count'),
+        days_with_data=Count('calendar_day_id', distinct=True),
+    )
+    kpis = {
+        'total_requests': int(kpis_raw['total_requests'] or 0),
+        'total_bytes': int(kpis_raw['total_bytes'] or 0),
+        'total_bytes_human': _format_bytes(kpis_raw['total_bytes'] or 0),
+        'avg_latency': round(float(kpis_raw['avg_latency'] or 0.0), 2),
+        'max_latency': round(float(kpis_raw['max_latency'] or 0.0), 2),
+        's2xx': int(kpis_raw['s2xx'] or 0),
+        's3xx': int(kpis_raw['s3xx'] or 0),
+        's4xx': int(kpis_raw['s4xx'] or 0),
+        's5xx': int(kpis_raw['s5xx'] or 0),
+        'errors_4xx_5xx': int((kpis_raw['s4xx'] or 0) + (kpis_raw['s5xx'] or 0)),
+        'cf_reqs': int(kpis_raw['cf_reqs'] or 0),
+        'direct_reqs': int(kpis_raw['direct_reqs'] or 0),
+        'lan_reqs': int(kpis_raw['lan_reqs'] or 0),
+        'threat_reqs': int(kpis_raw['threat_reqs'] or 0),
+        'sec_events': int(kpis_raw['sec_events'] or 0),
+        'ban_cands': int(kpis_raw['ban_cands'] or 0),
+        'bans_created': int(kpis_raw['bans_created'] or 0),
+        'blocked_hits': int(kpis_raw['blocked_hits'] or 0),
+        'days_with_data': int(kpis_raw['days_with_data'] or 0),
+    }
+
+    # Serie temporal (mes a mes en informe anual; día a día en los demás periodos)
+    if period == 'annual':
+        ts_raw = list(
+            node_facts_qs.values('calendar_day__month')
+            .annotate(
+                reqs=Sum('total_requests'),
+                threats=Sum('threat_requests'),
+                events=Sum('security_events_count'),
+                s4=Sum('status_4xx'),
+                s5=Sum('status_5xx'),
+                bytes_s=Sum('total_bytes_sent'),
+                bans=Sum('bans_created_count'),
+            )
+            .order_by('calendar_day__month')
+        )
+        time_series = [
+            {
+                'label': f"{MONTH_NAME_MAP.get(r['calendar_day__month'], r['calendar_day__month'])} {sel_year}",
+                'key': f"{sel_year}-{int(r['calendar_day__month']):02d}",
+                'reqs': int(r['reqs'] or 0),
+                'threats': int(r['threats'] or 0),
+                'events': int(r['events'] or 0),
+                'errs': int((r['s4'] or 0) + (r['s5'] or 0)),
+                'bytes_human': _format_bytes(r['bytes_s'] or 0),
+                'bans': int(r['bans'] or 0),
+            }
+            for r in ts_raw
+        ]
+    else:
+        ts_raw = list(
+            node_facts_qs.values('calendar_day_id')
+            .annotate(
+                reqs=Sum('total_requests'),
+                threats=Sum('threat_requests'),
+                events=Sum('security_events_count'),
+                s4=Sum('status_4xx'),
+                s5=Sum('status_5xx'),
+                bytes_s=Sum('total_bytes_sent'),
+                bans=Sum('bans_created_count'),
+            )
+            .order_by('calendar_day_id')
+        )
+        time_series = [
+            {
+                'label': r['calendar_day_id'].isoformat(),
+                'key': r['calendar_day_id'].isoformat(),
+                'reqs': int(r['reqs'] or 0),
+                'threats': int(r['threats'] or 0),
+                'events': int(r['events'] or 0),
+                'errs': int((r['s4'] or 0) + (r['s5'] or 0)),
+                'bytes_human': _format_bytes(r['bytes_s'] or 0),
+                'bans': int(r['bans'] or 0),
+            }
+            for r in ts_raw
+        ]
+
+    max_ts_reqs = max([row['reqs'] for row in time_series], default=1) or 1
+    for row in time_series:
+        row['pct_bar'] = max(2, round((row['reqs'] / max_ts_reqs) * 100)) if row['reqs'] > 0 else 0
+
+    # Desglose por Nodo Proxy (JOIN con DimProxy)
+    by_proxy = list(
+        node_facts_qs.values('proxy__id', 'proxy__name', 'proxy__ip_address', 'proxy__location_label')
+        .annotate(
+            reqs=Sum('total_requests'),
+            bytes_s=Sum('total_bytes_sent'),
+            avg_lat=Avg('avg_latency_ms'),
+            s2xx=Sum('status_2xx'),
+            s4xx=Sum('status_4xx'),
+            s5xx=Sum('status_5xx'),
+            cf_reqs=Sum('cloudflare_requests'),
+            direct_reqs=Sum('direct_public_requests'),
+            lan_reqs=Sum('lan_requests'),
+            threats=Sum('threat_requests'),
+            events=Sum('security_events_count'),
+            blocked_hits=Sum('blocked_attempts_count'),
+        )
+        .order_by('-reqs')
+    )
+    for row in by_proxy:
+        row['bytes_human'] = _format_bytes(row['bytes_s'] or 0)
+        row['avg_lat'] = round(float(row['avg_lat'] or 0.0), 2)
+
+    # Curva horaria agregada (00..23h)
+    hourly_map = {
+        int(r['hour']): {
+            'hour': int(r['hour']),
+            'label': f"{int(r['hour']):02d}:00",
+            'reqs': int(r['reqs'] or 0),
+            'errs': int(r['errs'] or 0),
+            'threats': int(r['threats'] or 0),
+        }
+        for r in hourly_facts_qs.values('hour').annotate(
+            reqs=Sum('total_requests'),
+            errs=Sum('error_4xx_5xx'),
+            threats=Sum('threat_requests'),
+        )
+    }
+    hourly_series = [
+        hourly_map.get(h, {'hour': h, 'label': f"{h:02d}:00", 'reqs': 0, 'errs': 0, 'threats': 0})
+        for h in range(24)
+    ]
+    max_hr_reqs = max([r['reqs'] for r in hourly_series], default=1) or 1
+    for r in hourly_series:
+        r['pct_bar'] = max(2, round((r['reqs'] / max_hr_reqs) * 100)) if r['reqs'] > 0 else 0
+
+    # Top Países (JOIN con DimCountry)
+    top_countries = list(
+        country_facts_qs.values('country__code', 'country__name')
+        .annotate(
+            reqs=Sum('total_requests'),
+            threats=Sum('threat_requests'),
+            bytes_s=Sum('bytes_sent'),
+        )
+        .order_by('-reqs')[:15]
+    )
+    for row in top_countries:
+        row['bytes_human'] = _format_bytes(row['bytes_s'] or 0)
+
+    # Top Reglas de Seguridad (JOIN con DimSecurityRule)
+    top_rules = list(
+        rule_facts_qs.values('rule_dim__code', 'rule_dim__name', 'rule_dim__category', 'severity')
+        .annotate(
+            events=Sum('events_count'),
+            attackers=Sum('unique_attacker_ips'),
+        )
+        .order_by('-events')[:15]
+    )
+
+    # Top IPs Atacantes del periodo (JOIN con DimCountry)
+    top_attackers = list(
+        attacker_facts_qs.values('client_ip', 'country__code', 'country__name')
+        .annotate(
+            reqs=Sum('total_requests'),
+            errs=Sum('error_requests'),
+            events=Sum('security_events_count'),
+            max_risk=Max('max_risk_score'),
+            days_seen=Count('calendar_day_id', distinct=True),
+            banned_days=Count('id', filter=Q(was_banned=True)),
+        )
+        .order_by('-events', '-errs', '-reqs')[:20]
+    )
+
+    # Top Rutas URI (JOIN con DimProxy)
+    top_uris = list(
+        uri_facts_qs.values('http_method', 'uri_path', 'proxy__name')
+        .annotate(
+            reqs=Sum('total_requests'),
+            errs=Sum('error_requests'),
+            threats=Sum('threat_requests'),
+        )
+        .order_by('-threats', '-errs', '-reqs')[:20]
+    )
+
+    # Opciones dinámicas de filtros (sin años ni nodos hardcodeados)
+    available_years = sorted(
+        set(DimCalendarDay.objects.values_list('year', flat=True).distinct()) | {today_local.year},
+        reverse=True,
+    )
+    available_proxies = list(DimProxy.objects.all())
+    recent_batches = list(DailyRollupBatch.objects.select_related('calendar_day').order_by('-calendar_day_id')[:15])
+
+    return {
+        'period': period,
+        'period_label': period_label,
+        'sel_year': sel_year,
+        'sel_month': sel_month,
+        'sel_quarter': sel_quarter,
+        'sel_proxy_id': sel_proxy_id,
+        'date_from': raw_from,
+        'date_to': raw_to,
+        'available_years': available_years,
+        'month_choices': MONTH_NAMES_ES,
+        'quarter_choices': [(1, 'Q1 (Ene–Mar)'), (2, 'Q2 (Abr–Jun)'), (3, 'Q3 (Jul–Sep)'), (4, 'Q4 (Oct–Dic)')],
+        'available_proxies': available_proxies,
+        'kpis': kpis,
+        'time_series': time_series,
+        'by_proxy': by_proxy,
+        'hourly_series': hourly_series,
+        'top_countries': top_countries,
+        'top_rules': top_rules,
+        'top_attackers': top_attackers,
+        'top_uris': top_uris,
+        'recent_batches': recent_batches,
+    }
+
+
+@login_required
+def historical_reports_view(request):
+    ctx = _build_historical_query_context(request)
+    return render(request, 'reports/historical.html', ctx)
+
+
+@login_required
+def trigger_rollup_view(request):
+    """Lanza la consolidación diaria en paralelo en mithril-worker (sin bloquear mithril-web)."""
+    if request.method != 'POST':
+        return redirect('reports:historical')
+
+    include_today = 'include_today' in request.POST
+    purge_raw = 'no_purge' not in request.POST
+
+    try:
+        from .tasks import run_midnight_daily_rollup_task
+        run_midnight_daily_rollup_task.delay(
+            triggered_by=f"web_ui:{request.user.username}",
+            include_today_preview=include_today,
+            purge_raw=purge_raw,
+        )
+        messages.success(
+            request,
+            "⚡ Consolidación diaria relacional encolada en mithril-worker en segundo plano. Actualiza en unos segundos para ver los lotes completados.",
+        )
+    except Exception as exc:
+        messages.error(request, f"❌ No se pudo encolar el proceso en Celery Worker: {exc}")
+
+    return redirect('reports:historical')
+
 
 @login_required
 def reports_index_view(request):
@@ -61,7 +421,11 @@ def reports_index_view(request):
             log.country_code = 'LAN'
             log.country_name = 'Red Interna (LAN)'
         elif log.is_own_public_ip or meta.get('cf_country'):
-            geo = resolve_geoip(log.real_client_ip or log.client_ip, cf_country=meta.get('cf_country', ''))
+            geo = resolve_geoip(
+                log.real_client_ip or log.client_ip,
+                cf_country=meta.get('cf_country', ''),
+                allow_network=False,
+            )
             log.country_code = geo['country_code']
             log.country_name = geo['country_name']
         log.is_direct_public_ip = meta.get('is_direct_public_ip', (not log.is_cloudflare and not log.is_local_ip and not log.is_own_public_ip))
@@ -73,26 +437,43 @@ def reports_index_view(request):
         ev.cloudflare_ip = meta['cloudflare_ip']
         ev.real_client_ip = meta['real_client_ip']
 
+    consolidated_days_count = DailyRollupBatch.objects.filter(status__in=('COMPLETED', 'PURGED')).count()
+
     return render(request, 'reports/index.html', {
         'audit_records': audit_records,
         'recent_events': recent_events,
         'recent_traffic': recent_traffic,
         'total_traffic_count': total_traffic_count,
+        'consolidated_days_count': consolidated_days_count,
         'search_ip': search_ip,
         'search_uri': search_uri,
         'search_status': search_status,
         'hide_local': hide_local,
     })
 
+
 @login_required
 def export_csv_view(request):
     data_type = request.GET.get('type', 'audit')
-    response = HttpResponse(content_type='text/csv')
+    response = HttpResponse(content_type='text/csv; charset=utf-8')
     response['Content-Disposition'] = f'attachment; filename="mithril_{data_type}_export.csv"'
 
     writer = csv.writer(response)
 
-    if data_type == 'events':
+    if data_type == 'historical':
+        ctx = _build_historical_query_context(request)
+        writer.writerow(['Periodo', 'Peticiones', 'Errores 4xx/5xx', 'Peticiones Maliciosas', 'Eventos Seguridad', 'Bloqueos Creados', 'Volumen'])
+        for row in ctx['time_series']:
+            writer.writerow([
+                row['label'],
+                row['reqs'],
+                row['errs'],
+                row['threats'],
+                row['events'],
+                row['bans'],
+                row['bytes_human'],
+            ])
+    elif data_type == 'events':
         writer.writerow(['ID', 'Fecha', 'Severidad', 'IP Atacante', 'Regla', 'Carga Coincidente', 'Nodo'])
         events = SecurityEvent.objects.select_related('rule', 'node').all()[:2000]
         for e in events:
@@ -139,11 +520,27 @@ def export_csv_view(request):
 
     return response
 
+
 @login_required
 def export_json_view(request):
     data_type = request.GET.get('type', 'audit')
 
-    if data_type == 'events':
+    if data_type == 'historical':
+        ctx = _build_historical_query_context(request)
+        return JsonResponse({
+            'export_type': 'historical_warehouse',
+            'period': ctx['period'],
+            'period_label': ctx['period_label'],
+            'kpis': ctx['kpis'],
+            'time_series': ctx['time_series'],
+            'by_proxy': ctx['by_proxy'],
+            'hourly_series': ctx['hourly_series'],
+            'top_countries': ctx['top_countries'],
+            'top_rules': ctx['top_rules'],
+            'top_attackers': ctx['top_attackers'],
+            'top_uris': ctx['top_uris'],
+        })
+    elif data_type == 'events':
         events = list(SecurityEvent.objects.select_related('rule', 'node').values(
             'id', 'created_at', 'severity', 'client_ip', 'matched_payload', 'details', 'node__name', 'rule__name'
         )[:1000])

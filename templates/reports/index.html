@@ -13,7 +13,10 @@
     </p>
   </div>
 
-  <div style="display: flex; gap: 0.6rem;">
+  <div style="display: flex; gap: 0.6rem; flex-wrap: wrap;">
+    <a href="{% url 'reports:historical' %}" class="btn btn-cyan">
+      📊 Informes Históricos Mensual / Anual ({{ consolidated_days_count|default:"0" }}d)
+    </a>
     <a href="{% url 'reports:export_csv' %}?type=traffic" class="btn btn-dim">
       🌐 Exportar Tráfico HTTP (CSV)
     </a>
@@ -23,7 +26,7 @@
     <a href="{% url 'reports:export_csv' %}?type=events" class="btn btn-dim">
       🚨 Exportar Incidentes (CSV)
     </a>
-    <a href="{% url 'reports:export_json' %}?type=audit" class="btn btn-cyan">
+    <a href="{% url 'reports:export_json' %}?type=audit" class="btn btn-dim">
       📦 Exportar (JSON)
     </a>
   </div>
@@ -58,7 +61,7 @@
         <thead>
           <tr>
             <th>ID</th>
-            <th>Fecha y Hora (UTC)</th>
+            <th>Fecha y Hora</th>
             <th>IP Nodo / Conexión</th>
             <th>IP Real Cliente</th>
             <th>País</th>
