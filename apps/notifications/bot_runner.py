@@ -63,10 +63,10 @@ def _register_bot_commands(bot_token):
             f"https://api.telegram.org/bot{bot_token}/setMyCommands",
             json={
                 'commands': [
-                    {'command': 'pendientes', 'description': 'Ver candidatos a bloqueo pendientes (con botones)'},
-                    {'command': 'bloqueados', 'description': 'Ver IPs bloqueadas activas e intentos repelidos'},
-                    {'command': 'estado', 'description': 'Estado en vivo de proxies y alertas SOC'},
-                    {'command': 'ayuda', 'description': 'Mostrar guía de comandos del bot'},
+                    {'command': 'pendientes', 'description': 'Candidatos pendientes'},
+                    {'command': 'bloqueados', 'description': 'IPs bloqueadas activas'},
+                    {'command': 'estado', 'description': 'Estado de proxies y SOC'},
+                    {'command': 'ayuda', 'description': 'Guía de comandos'},
                 ]
             },
             timeout=8,

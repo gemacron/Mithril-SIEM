@@ -229,28 +229,28 @@ def edit_telegram_message(bot_token, chat_id, message_id, html_text, reply_marku
 
 
 def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_btn=True, include_back_btn=False):
-    """Construye los botones interactivos (Ver Evidencia / Volver, Descartar y Bloquear con duraciones 24h / 7d / Permanente)."""
+    """Construye los botones interactivos compactos (óptimos para celular y PC)."""
     rows = []
     if can_manage_bans:
         row1 = []
         if include_info_btn:
-            row1.append({'text': '🔎 Ver Ataque Completo', 'callback_data': f'cand:info:{candidate_id}'})
+            row1.append({'text': '🔎 Ver Detalle', 'callback_data': f'cand:info:{candidate_id}'})
         elif include_back_btn:
-            row1.append({'text': '⬅️ Volver al Resumen', 'callback_data': f'cand:summary:{candidate_id}'})
+            row1.append({'text': '⬅️ Resumen', 'callback_data': f'cand:summary:{candidate_id}'})
         row1.append({'text': '🗑️ Descartar', 'callback_data': f'cand:dismiss:{candidate_id}'})
         rows.append(row1)
         rows.append([
-            {'text': '🛑 Bloq. 24h', 'callback_data': f'cand:ban:{candidate_id}:24'},
-            {'text': '🛑 Bloq. 7d', 'callback_data': f'cand:ban:{candidate_id}:168'},
+            {'text': '🛑 24h', 'callback_data': f'cand:ban:{candidate_id}:24'},
+            {'text': '🛑 7 días', 'callback_data': f'cand:ban:{candidate_id}:168'},
             {'text': '⛔ Permanente', 'callback_data': f'cand:ban:{candidate_id}:0'},
         ])
     elif include_info_btn:
         rows.append([
-            {'text': '🔎 Ver Ataque Completo', 'callback_data': f'cand:info:{candidate_id}'},
+            {'text': '🔎 Ver Detalle', 'callback_data': f'cand:info:{candidate_id}'},
         ])
     elif include_back_btn:
         rows.append([
-            {'text': '⬅️ Volver al Resumen', 'callback_data': f'cand:summary:{candidate_id}'},
+            {'text': '⬅️ Resumen', 'callback_data': f'cand:summary:{candidate_id}'},
         ])
     return {'inline_keyboard': rows} if rows else None
 
