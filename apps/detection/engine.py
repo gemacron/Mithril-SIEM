@@ -1439,6 +1439,46 @@ def sync_unbanned_threats_to_candidates(force=False):
         _CANDIDATE_SYNC_LOCK.release()
 
 
+_CF_CHALLENGE_SCRIPT_RX = re.compile(
+    r'<script>\(function\(\)\{function c\(\)\{.*?window\.__CF\$cv\$params=.*?/cdn-cgi/challenge-platform/scripts/jsd/main\.js.*?(?:</script>|$)',
+    re.IGNORECASE | re.DOTALL,
+)
+_REAL_XSS_BYPASS_GUARD_RX = re.compile(
+    r'(\balert\s*\(|\bconfirm\s*\(|\bprompt\s*\(|\bdocument\.cookie\b|\beval\s*\()',
+    re.IGNORECASE,
+)
+
+
+def _sanitize_body_for_signature_scan(uri, method, status_code, body_snippet):
+    """
+    Filtra únicamente cuerpos serializados de protocolos estándar de telemetría/logs (GELF v1.1,
+    OTLP, Sentry) aceptados con 200/202/204 y el bloque <script> oficial de páginas de error de
+    Cloudflare, evitando falsos positivos sin afectar la inspección de URI, query, headers o ataques reales.
+    """
+    if not body_snippet:
+        return ''
+
+    pure_path = str(uri or '').split('?', 1)[0].strip()
+    if pure_path.startswith('[') and ']' in pure_path:
+        pure_path = pure_path.split(']', 1)[1].strip()
+    path_low = pure_path.rstrip('/').lower()
+    body_stripped = body_snippet.lstrip()
+
+    # 1. Protocolos universales de ingestión de logs / telemetría (GELF v1.1, OTLP, Sentry Envelope)
+    if str(method or '').upper() == 'POST' and int(status_code or 0) in (200, 202, 204):
+        if path_low.endswith('/gelf') and body_stripped.startswith('{') and '"version"' in body_stripped[:120] and '"short_message"' in body_stripped[:400]:
+            return ''
+        if path_low.endswith(('/v1/logs', '/v1/traces', '/v1/metrics', '/envelope')) and body_stripped.startswith('{'):
+            return ''
+
+    # 2. Bloque <script> estándar de desafío JS inyectado por Cloudflare en páginas 5xx capturadas en logs
+    if 'window.__CF$cv$params=' in body_snippet and '/cdn-cgi/challenge-platform/scripts/jsd/main.js' in body_snippet:
+        if not _REAL_XSS_BYPASS_GUARD_RX.search(body_snippet):
+            return _CF_CHALLENGE_SCRIPT_RX.sub(' ', body_snippet)
+
+    return body_snippet
+
+
 def process_incoming_log(data, node=None, defer_node_update=False):
     """
     Procesa, normaliza, enriquece e inspecciona cada petición recibida de Nginx.
@@ -1576,9 +1616,10 @@ def process_incoming_log(data, node=None, defer_node_update=False):
     active_rules = get_cached_active_rules()
 
     # Normalizar y decodificar URL/Query/User-Agent/Referer/Host/Body para detectar ataques en GET, POST, PUT, PATCH y headers
-    body_snippet = str(incoming_headers.get('body_snippet') or '')
+    raw_body_snippet = str(incoming_headers.get('body_snippet') or '')
+    body_for_scan = _sanitize_body_for_signature_scan(log.uri, log.http_method, log.status_code, raw_body_snippet)
     host_hdr_val = str(incoming_headers.get('host') or incoming_headers.get('Host') or '')
-    raw_combined = f"{log.uri} {log.query_params} {log.user_agent} {log.referer} {host_hdr_val} {body_snippet}"
+    raw_combined = f"{log.uri} {log.query_params} {log.user_agent} {log.referer} {host_hdr_val} {body_for_scan}"
     full_target_string = normalize_inspection_payload(raw_combined)
     normalized_uri = normalize_inspection_payload(f"{log.uri} {log.query_params}")
 
