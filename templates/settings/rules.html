@@ -18,6 +18,7 @@
       <span class="badge" style="background: rgba(246, 130, 31, 0.2); color: #f6821f; border: 1px solid rgba(246, 130, 31, 0.55); font-weight: 800;">
         {{ cf_status.ipv4_count }} IPv4 + {{ cf_status.ipv6_count }} IPv6 ({{ cf_status.total_cidrs }} CIDRs)
       </span>
+      {% if user_perms.can_manage_rules %}
       <form method="POST" action="{% url 'detection:rules' %}" style="margin: 0;">
         {% csrf_token %}
         <input type="hidden" name="action" value="sync_cloudflare">
@@ -25,6 +26,7 @@
           🔄 Sincronizar Endpoint Cloudflare Ahora
         </button>
       </form>
+      {% endif %}
     </div>
   </div>
   <div class="panel-body" style="padding: 0.9rem 1.25rem;">
@@ -67,6 +69,7 @@
 </div>
 
 <!-- Creador / Editor Universal de Reglas Heurísticas y Expresiones Regulares -->
+{% if user_perms.can_manage_rules %}
 <div class="panel" style="margin-bottom: 1.5rem;">
   <div class="panel-header">
     <div>
@@ -127,6 +130,7 @@
     </form>
   </div>
 </div>
+{% endif %}
 
 <div class="panel">
   <div class="panel-header">
@@ -189,6 +193,7 @@
             {% endif %}
           </td>
           <td style="text-align: right; white-space: nowrap;">
+            {% if user_perms.can_manage_rules %}
             <button type="button" class="btn btn-dim" style="padding: 0.25rem 0.5rem; font-size: 0.72rem; margin-right: 0.3rem;"
               onclick="loadRuleToEditor('{{ r.code|escapejs }}', '{{ r.name|escapejs }}', '{{ r.category|escapejs }}', '{{ r.pattern_regex|escapejs }}', '{{ r.threshold_count }}', '{{ r.threshold_seconds }}', '{{ r.risk_points }}', '{{ r.description|escapejs }}')">
               ✏️ Editar
@@ -205,6 +210,9 @@
                 ✕
               </button>
             </form>
+            {% else %}
+            <span class="badge low" style="font-size: 0.7rem;">👁️ Solo Lectura</span>
+            {% endif %}
           </td>
         </tr>
         {% empty %}

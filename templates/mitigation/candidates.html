@@ -94,6 +94,7 @@
                 🔍 Info / Petición
               </button>
 
+              {% if user_perms.can_block_ips %}
               <form method="POST" action="{% url 'mitigation:approve_candidate' c.id %}" style="display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap;">
                 {% csrf_token %}
                 {% if c.real_client_ip %}
@@ -123,6 +124,9 @@
                   ✕ Descartar
                 </button>
               </form>
+              {% else %}
+              <span class="badge low" style="padding: 0.3rem 0.6rem;">👁️ Solo Lectura</span>
+              {% endif %}
             </div>
           </td>
         </tr>

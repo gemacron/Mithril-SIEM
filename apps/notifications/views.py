@@ -1,7 +1,7 @@
 import os
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
 from django.contrib import messages
+from apps.core.permissions import mithril_permission_required
 from apps.reports.models import AuditTrail
 from .models import (
     TelegramConfig,
@@ -21,7 +21,7 @@ from .services import (
 )
 
 
-@login_required
+@mithril_permission_required('can_manage_telegram')
 def telegram_settings_view(request):
     config, _ = TelegramConfig.objects.get_or_create(id=1)
 

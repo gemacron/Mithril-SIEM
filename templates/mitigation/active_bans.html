@@ -87,15 +87,21 @@
           </td>
           <td style="text-align: right;">
             <div style="display: inline-flex; align-items: center; gap: 0.4rem;">
+              {% if user_perms.can_view_reports %}
               <a href="{% url 'reports:index' %}?ip={{ b.client_ip|urlencode }}" class="btn btn-dim" style="padding: 0.35rem 0.6rem; font-size: 0.74rem; color: var(--neon-cyan); border-color: rgba(0, 229, 255, 0.35);" title="Buscar actividad histórica de esta IP en Informes">
                 🔍 Logs
               </a>
+              {% endif %}
+              {% if user_perms.can_revoke_bans %}
               <form method="POST" action="{% url 'mitigation:revoke_ban' b.id %}" style="margin: 0;">
                 {% csrf_token %}
                 <button type="submit" class="btn btn-dim" style="padding: 0.35rem 0.75rem; color: var(--neon-crimson); border-color: rgba(255, 51, 102, 0.4);" onclick="return confirm('¿Seguro que deseas revocar el bloqueo para esta IP?');">
                   🔓 Desbloquear
                 </button>
               </form>
+              {% else %}
+              <span class="badge low" style="font-size: 0.7rem;">👁️ Solo Lectura</span>
+              {% endif %}
             </div>
           </td>
         </tr>

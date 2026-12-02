@@ -1,7 +1,7 @@
 import os
 from django.core.management.base import BaseCommand
 from django.contrib.auth.models import User
-from apps.core.models import UserProfile
+from apps.core.models import Role, UserProfile
 from apps.detection.models import SecurityRule
 from apps.detection.engine import (
     _probe_own_public_wan_worker,
@@ -29,14 +29,22 @@ class Command(BaseCommand):
         if created:
             user.set_password(admin_password)
             user.save()
+            admin_role = Role.objects.filter(code='SUPERADMIN').first()
             profile, _ = UserProfile.objects.get_or_create(user=user)
             profile.must_change_password = True
             profile.has_completed_2fa = False
+            if admin_role:
+                profile.role = admin_role
             profile.save()
             self.stdout.write(self.style.SUCCESS(
                 f"✅ Usuario administrador '{admin_username}' creado con cambio obligatorio de contraseña."
             ))
         else:
+            admin_role = Role.objects.filter(code='SUPERADMIN').first()
+            profile, _ = UserProfile.objects.get_or_create(user=user)
+            if admin_role and profile.role_id is None:
+                profile.role = admin_role
+                profile.save(update_fields=['role'])
             self.stdout.write(self.style.NOTICE(f"ℹ️ El usuario administrador '{admin_username}' ya existe."))
 
         # 2. Reglas universales de detección y heurística para cualquier topología Nginx

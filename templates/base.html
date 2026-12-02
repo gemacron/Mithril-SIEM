@@ -22,7 +22,10 @@
     {% if user.is_authenticated %}
     <nav>
       <ul class="nav-links">
+        {% if user_perms.can_view_dashboard %}
         <li><a href="{% url 'analytics:dashboard' %}" class="nav-link {% if request.resolver_match.app_name == 'analytics' %}active{% endif %}">📊 SOC War Room</a></li>
+        {% endif %}
+        {% if user_perms.can_view_threats %}
         <li>
           <a href="{% url 'mitigation:candidates' %}" class="nav-link {% if request.resolver_match.url_name == 'candidates' %}active{% endif %}">
             ⚠️ Candidatos a Bloqueo
@@ -30,16 +33,29 @@
           </a>
         </li>
         <li><a href="{% url 'mitigation:active_bans' %}" class="nav-link {% if request.resolver_match.url_name == 'active_bans' %}active{% endif %}">🛑 Bloqueos Activos (<span id="navActiveBansCount">{{ active_bans_count|default:"0" }}</span>)</a></li>
+        {% endif %}
+        {% if user_perms.can_view_nodes %}
         <li><a href="{% url 'nodes:list' %}" class="nav-link {% if request.resolver_match.app_name == 'nodes' %}active{% endif %}">📡 Nodos Proxy (<span id="navOnlineNodesCount">{{ online_nodes_count|default:"0" }}</span>)</a></li>
+        {% endif %}
+        {% if user_perms.can_view_rules %}
         <li><a href="{% url 'detection:rules' %}" class="nav-link {% if request.resolver_match.app_name == 'detection' %}active{% endif %}">⚙️ Reglas</a></li>
+        {% endif %}
+        {% if user_perms.can_view_reports %}
         <li><a href="{% url 'reports:charts' %}" class="nav-link {% if request.resolver_match.url_name == 'charts' %}active{% endif %}">📈 Gráficos</a></li>
         <li><a href="{% url 'reports:index' %}" class="nav-link {% if request.resolver_match.app_name == 'reports' and request.resolver_match.url_name != 'charts' %}active{% endif %}">📜 Reportes</a></li>
+        {% endif %}
       </ul>
     </nav>
 
     <div class="nav-right">
-      <a href="{% url 'notifications:settings' %}" class="nav-link" title="Configurar Telegram">✈️ Telegram</a>
-      <span class="badge safe" style="font-family: var(--font-mono);">OP: {{ user.username }}</span>
+      {% if user_perms.can_manage_users %}
+      <a href="{% url 'core:users_management' %}" class="nav-link {% if request.resolver_match.url_name == 'users_management' %}active{% endif %}" title="Gestionar Usuarios, Roles y Permisos">👥 Usuarios</a>
+      {% endif %}
+      {% if user_perms.can_manage_telegram %}
+      <a href="{% url 'notifications:settings' %}" class="nav-link {% if request.resolver_match.app_name == 'notifications' %}active{% endif %}" title="Configurar Telegram">✈️ Telegram</a>
+      {% endif %}
+      <span class="badge safe" style="font-family: var(--font-mono);" title="Usuario conectado">OP: {{ user.username }}</span>
+      <span class="badge {{ user_perms.role_color|default:'low' }}" style="font-size: 0.68rem;" title="Rol RBAC: {{ user_perms.role_code|default:'SIN_ROL' }}">{{ user_perms.role_name|default:"Sin rol" }}</span>
       <a href="{% url 'core:logout' %}" class="btn btn-dim" style="padding: 0.3rem 0.6rem;">Cerrar Sesión</a>
     </div>
     {% endif %}
@@ -138,6 +154,7 @@
           <span style="font-size: 0.76rem; color: var(--text-dim);">
             Acción directa de mitigación sobre la IP del cliente en todos los proxies conectados:
           </span>
+          {% if user_perms.can_block_ips %}
           <form id="logInspDirectBanForm" method="POST" action="{% url 'mitigation:manual_ban_ip' %}" style="display: inline-flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
             <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
             <input type="hidden" id="logInspBanTargetIp" name="client_ip" value="">
@@ -152,6 +169,11 @@
               🛑 Bloquear IP Ahora
             </button>
           </form>
+          {% else %}
+          <span class="badge low" style="padding: 0.35rem 0.75rem;">
+            👁️ Modo Solo Lectura — Tu rol ({{ user_perms.role_name }}) no tiene permiso para bloquear IPs
+          </span>
+          {% endif %}
         </div>
       </div>
     </div>
@@ -303,6 +325,7 @@
             Revisa el payload y las cabeceras antes de aplicar el bloqueo en los proxies Nginx.
           </span>
           <div style="display: flex; gap: 0.6rem; align-items: center;">
+            {% if user_perms.can_block_ips %}
             <form id="inspApproveForm" method="POST" action="" style="display: inline-flex; gap: 0.4rem; align-items: center; flex-wrap: wrap;">
               <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
               <select id="inspTargetIpSelect" name="target_ip" class="form-input" style="display: none; padding: 0.35rem 0.6rem; font-size: 0.76rem; width: auto; border-color: rgba(0, 229, 255, 0.55); color: #00e5ff;"></select>
@@ -322,6 +345,11 @@
                 ✕ Descartar Candidato
               </button>
             </form>
+            {% else %}
+            <span class="badge low" style="padding: 0.35rem 0.75rem;">
+              👁️ Solo Lectura — Tu rol ({{ user_perms.role_name }}) no permite bloquear ni descartar
+            </span>
+            {% endif %}
           </div>
         </div>
       </div>
@@ -329,6 +357,16 @@
   </div>
 
   <script>
+    window.MITHRIL_PERMS = {
+      can_view_dashboard: {% if user_perms.can_view_dashboard %}true{% else %}false{% endif %},
+      can_view_threats: {% if user_perms.can_view_threats %}true{% else %}false{% endif %},
+      can_block_ips: {% if user_perms.can_block_ips %}true{% else %}false{% endif %},
+      can_revoke_bans: {% if user_perms.can_revoke_bans %}true{% else %}false{% endif %},
+      can_manage_nodes: {% if user_perms.can_manage_nodes %}true{% else %}false{% endif %},
+      can_manage_rules: {% if user_perms.can_manage_rules %}true{% else %}false{% endif %},
+      can_export_reports: {% if user_perms.can_export_reports %}true{% else %}false{% endif %},
+      can_manage_users: {% if user_perms.can_manage_users %}true{% else %}false{% endif %}
+    };
     window._inspRecentRequests = [];
 
     function renderSelectedRequestDetails(req) {
@@ -366,8 +404,10 @@
       document.getElementById('inspIpTitle').textContent = 'Cargando...';
       document.getElementById('inspRuleName').textContent = 'Consultando evidencia forense...';
       document.getElementById('inspRawHttp').textContent = 'Cargando petición HTTP...';
-      document.getElementById('inspApproveForm').action = `/mitigation/candidates/${candidateId}/approve/`;
-      document.getElementById('inspDismissForm').action = `/mitigation/candidates/${candidateId}/dismiss/`;
+      const approveFormEl = document.getElementById('inspApproveForm');
+      const dismissFormEl = document.getElementById('inspDismissForm');
+      if (approveFormEl) approveFormEl.action = `/mitigation/candidates/${candidateId}/approve/`;
+      if (dismissFormEl) dismissFormEl.action = `/mitigation/candidates/${candidateId}/dismiss/`;
 
       fetch(`/mitigation/candidates/${candidateId}/inspect/`)
         .then(res => {

@@ -1,11 +1,17 @@
 import math
-from django.shortcuts import render
+from django.shortcuts import render, redirect
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.core.cache import cache
 from django.db.models import Count, Q
 from django.utils import timezone
 from datetime import timedelta
+from apps.core.permissions import (
+    mithril_permission_required,
+    user_has_perm,
+    get_default_landing_url_name,
+    _denied_response,
+)
 from apps.nodes.models import ProxyNode
 from apps.mitigation.models import BanCandidate, ActiveBan
 from apps.detection.models import TrafficLog, SecurityEvent
@@ -46,6 +52,12 @@ def _enrich_candidate_cf(c):
 
 @login_required
 def dashboard_view(request):
+    if not user_has_perm(request.user, 'can_view_dashboard'):
+        landing = get_default_landing_url_name(request.user)
+        if landing and landing != 'analytics:dashboard':
+            return redirect(landing)
+        return _denied_response(request, 'can_view_dashboard')
+
     nodes = ProxyNode.objects.all()
     for n in nodes:
         n.check_health()
@@ -132,7 +144,7 @@ def dashboard_view(request):
     }
     return render(request, 'dashboard/index.html', context)
 
-@login_required
+@mithril_permission_required('can_view_dashboard', force_json=True)
 def api_map_data(request):
     """
     Retorna ÚNICAMENTE tráfico activo en tiempo real (ventana móvil de los últimos 90 segundos,
@@ -329,7 +341,7 @@ def api_map_data(request):
     cache.set(map_cache_key, map_payload, timeout=3)
     return JsonResponse(map_payload)
 
-@login_required
+@mithril_permission_required('can_view_dashboard', force_json=True)
 def api_live_stats(request):
     cached_stats = cache.get('api_live_stats_v1')
     if cached_stats is not None:
@@ -461,7 +473,7 @@ def api_live_stats(request):
     return JsonResponse(stats_payload)
 
 
-@login_required
+@mithril_permission_required('can_view_dashboard', force_json=True)
 def api_live_feed_logs(request):
     """
     Endpoint paginado y filtrable que retorna TODAS las peticiones registradas en el día de hoy

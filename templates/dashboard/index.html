@@ -292,7 +292,9 @@
         <div class="panel-title">
           <span>⚠️</span> CANDIDATOS A BLOQUEO (AUTOBAN EN ESPERA)
         </div>
+        {% if user_perms.can_view_threats %}
         <a href="{% url 'mitigation:candidates' %}" class="btn btn-dim" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;">Ver Todos</a>
+        {% endif %}
       </div>
       <div class="panel-body" id="candidatesContainer" style="padding: 0.75rem; max-height: 460px; overflow-y: auto;">
         {% if candidates %}
@@ -320,16 +322,20 @@
               </div>
               {% endif %}
               
-              <div style="display: flex; gap: 0.4rem;">
+              <div style="display: flex; gap: 0.4rem; align-items: center;">
                 <button type="button" class="btn btn-cyan" style="font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="openCandidateInspectModal({{ c.id }})" title="Ver qué intentó hacer y todos los datos de la petición">
                   🔍 Info
                 </button>
+                {% if user_perms.can_block_ips %}
                 <button type="button" class="btn btn-crimson" style="flex: 1; justify-content: center; font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="submitCandidateDecisionAjax(event, {{ c.id }}, 'approve')">
                   🛑 Bloquear (24h)
                 </button>
                 <button type="button" class="btn btn-dim" style="font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="submitCandidateDecisionAjax(event, {{ c.id }}, 'dismiss')" title="Descartar">
                   ✕ Descartar
                 </button>
+                {% else %}
+                <span class="badge low" style="margin-left: auto; font-size: 0.68rem;">👁️ Solo lectura</span>
+                {% endif %}
               </div>
             </div>
             {% endfor %}
@@ -350,7 +356,9 @@
         <div class="panel-title">
           <span>📡</span> INFRAESTRUCTURA DE PROXIES
         </div>
+        {% if user_perms.can_manage_nodes %}
         <a href="{% url 'nodes:create' %}" class="btn btn-cyan" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;">+ Alta Proxy</a>
+        {% endif %}
       </div>
       <div class="panel-body" style="padding: 0;">
         <table class="terminal-table">
@@ -380,8 +388,8 @@
             {% empty %}
             <tr>
               <td colspan="3" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">
-                No hay proxies dados de alta.<br>
-                <a href="{% url 'nodes:create' %}" style="color: var(--neon-cyan); font-size: 0.8rem;">+ Agregar tu primer proxy Nginx</a>
+                No hay proxies dados de alta.
+                {% if user_perms.can_manage_nodes %}<br><a href="{% url 'nodes:create' %}" style="color: var(--neon-cyan); font-size: 0.8rem;">+ Agregar tu primer proxy Nginx</a>{% endif %}
               </td>
             </tr>
             {% endfor %}
@@ -398,5 +406,5 @@
 
 {% block extra_scripts %}
 <script src="{% static 'js/mithril-map.js' %}?v=20261126a"></script>
-<script src="{% static 'js/mithril-live.js' %}?v=20261126a"></script>
+<script src="{% static 'js/mithril-live.js' %}?v=20261202a"></script>
 {% endblock %}

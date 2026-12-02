@@ -3,10 +3,10 @@ import json
 from datetime import date, timedelta
 from django.shortcuts import render, redirect
 from django.contrib import messages
-from django.contrib.auth.decorators import login_required
 from django.db.models import Sum, Avg, Max, Count, Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
+from apps.core.permissions import mithril_permission_required
 from .models import (
     AuditTrail,
     DimCalendarDay,
@@ -337,13 +337,13 @@ def _build_historical_query_context(request):
     }
 
 
-@login_required
+@mithril_permission_required('can_view_reports')
 def historical_reports_view(request):
     ctx = _build_historical_query_context(request)
     return render(request, 'reports/historical.html', ctx)
 
 
-@login_required
+@mithril_permission_required('can_view_reports')
 def charts_dashboard_view(request):
     """
     Sección visual interactiva de Gráficos Estadísticos + Dataset de Aprendizaje IA/ML
@@ -409,7 +409,7 @@ def charts_dashboard_view(request):
     return render(request, 'reports/charts.html', ctx)
 
 
-@login_required
+@mithril_permission_required('can_export_reports')
 def export_ml_jsonl_view(request):
     """
     Exporta el dataset supervisado SecurityDecisionFeedback en formato JSONL
@@ -461,7 +461,7 @@ def export_ml_jsonl_view(request):
     return response
 
 
-@login_required
+@mithril_permission_required('can_export_reports')
 def trigger_rollup_view(request):
     """Lanza la consolidación diaria en paralelo en mithril-worker (sin bloquear mithril-web)."""
     if request.method != 'POST':
@@ -487,7 +487,7 @@ def trigger_rollup_view(request):
     return redirect('reports:historical')
 
 
-@login_required
+@mithril_permission_required('can_view_reports')
 def reports_index_view(request):
     search_ip = request.GET.get('ip', '').strip()
     search_uri = request.GET.get('uri', '').strip()
@@ -571,7 +571,7 @@ def reports_index_view(request):
     })
 
 
-@login_required
+@mithril_permission_required('can_export_reports')
 def export_csv_view(request):
     data_type = request.GET.get('type', 'audit')
     response = HttpResponse(content_type='text/csv; charset=utf-8')
@@ -668,7 +668,7 @@ def export_csv_view(request):
     return response
 
 
-@login_required
+@mithril_permission_required('can_export_reports')
 def export_json_view(request):
     data_type = request.GET.get('type', 'audit')
 

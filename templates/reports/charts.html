@@ -24,12 +24,14 @@
       <a href="{% url 'reports:index' %}" class="btn btn-dim">
         📜 Explorador &amp; Auditoría
       </a>
+      {% if user_perms.can_export_reports %}
       <a href="{% url 'reports:export_ml_jsonl' %}" class="btn btn-cyan" title="Exporta 1 muestra etiquetada por línea en JSONL para entrenar modelos IA/ML">
         🧠 Exportar Dataset IA (JSONL)
       </a>
       <a href="{% url 'reports:export_csv' %}?type=ml_feedback" class="btn btn-dim">
         📄 Dataset IA (CSV)
       </a>
+      {% endif %}
     </div>
   </div>
 

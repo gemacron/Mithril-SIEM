@@ -2,7 +2,6 @@ import re
 import json
 import time
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
 from django.http import JsonResponse
 from django.contrib import messages
@@ -10,6 +9,12 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 from datetime import timedelta
+from apps.core.permissions import (
+    mithril_permission_required,
+    mithril_any_permission_required,
+    user_has_perm,
+    _denied_response,
+)
 from .models import SecurityRule, TrafficLog, SecurityEvent
 from .engine import (
     process_incoming_log,
@@ -39,9 +44,11 @@ def _get_cached_nodes_maps():
         _INGEST_NODES_CACHE['ts'] = now_m
     return _INGEST_NODES_CACHE
 
-@login_required
+@mithril_permission_required('can_view_rules')
 def rules_list_view(request):
     if request.method == 'POST':
+        if not user_has_perm(request.user, 'can_manage_rules'):
+            return _denied_response(request, 'can_manage_rules')
         action = request.POST.get('action', 'create')
         if action == 'sync_cloudflare':
             cf_state = sync_cloudflare_ips(force=True)
@@ -115,18 +122,20 @@ def rules_list_view(request):
         'cf_status': cf_status,
     })
 
-@login_required
+@mithril_any_permission_required(('can_view_rules', 'can_view_dashboard'), force_json=True)
 def api_cloudflare_ips_status(request):
     """
     Endpoint para consultar o forzar la sincronización dinámica de los rangos CIDR oficiales de Cloudflare
     directamente desde https://api.cloudflare.com/client/v4/ips
     """
     if request.method == 'POST':
+        if not user_has_perm(request.user, 'can_manage_rules'):
+            return _denied_response(request, 'can_manage_rules', force_json=True)
         status_data = sync_cloudflare_ips(force=True)
         return JsonResponse({'status': 'synced', **status_data})
     return JsonResponse({'status': 'ok', **get_cloudflare_sync_status()})
 
-@login_required
+@mithril_permission_required('can_manage_rules')
 def rule_toggle_view(request, rule_id):
     if request.method != 'POST':
         return redirect('detection:rules')
@@ -148,7 +157,7 @@ def rule_toggle_view(request, rule_id):
     messages.info(request, f"Regla '{rule.code}' {status_str}.")
     return redirect('detection:rules')
 
-@login_required
+@mithril_permission_required('can_manage_rules')
 def rule_delete_view(request, rule_id):
     if request.method == 'POST':
         rule = get_object_or_404(SecurityRule, id=rule_id)
@@ -282,7 +291,7 @@ def api_ingest(request):
         'rejected_records': rejected_count,
     })
 
-@login_required
+@mithril_any_permission_required(('can_view_dashboard', 'can_view_reports', 'can_view_threats'), force_json=True)
 def log_inspect_api_view(request, log_id):
     """
     Devuelve la verificación técnica forense de una petición HTTP individual:

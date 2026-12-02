@@ -4,16 +4,22 @@
 {% block title %}Configuración Obligatoria de Seguridad Inicial{% endblock %}
 
 {% block content %}
-<div style="max-width: 800px; margin: 1.5rem auto;">
+<div style="max-width: {% if needs_password and needs_2fa %}800px{% else %}500px{% endif %}; margin: 1.5rem auto;">
   <div style="background: var(--bg-card); border: 1px solid var(--border-glow); border-radius: 12px; padding: 2.25rem; box-shadow: 0 10px 30px rgba(0,0,0,0.6);">
     
     <div style="border-bottom: 1px solid var(--border-dim); padding-bottom: 1.25rem; margin-bottom: 1.75rem; display: flex; align-items: center; justify-content: space-between;">
       <div>
-        <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--text-main); display: flex; align-items: center; gap: 0.6rem;">
+        <h1 style="font-size: 1.4rem; font-weight: 800; color: var(--text-main); display: flex; align-items: center; gap: 0.6rem;">
           🛡️ Inicialización de Seguridad Mithril
         </h1>
-        <p style="color: var(--neon-cyan); font-size: 0.85rem; margin-top: 0.3rem;">
-          Paso Obligatorio: Debes reemplazar las credenciales genéricas iniciales y activar 2FA TOTP.
+        <p style="color: var(--neon-cyan); font-size: 0.84rem; margin-top: 0.3rem;">
+          {% if needs_password and needs_2fa %}
+            Paso Obligatorio: Reemplaza tu contraseña temporal y activa 2FA TOTP.
+          {% elif needs_password %}
+            Paso Obligatorio: Define tu nueva contraseña personal segura (mínimo 12 caracteres).
+          {% else %}
+            Paso Obligatorio: Activa Google Authenticator (2FA TOTP) para proteger tu cuenta.
+          {% endif %}
         </p>
       </div>
       <span class="badge high">SETUP INICIAL</span>
@@ -22,33 +28,36 @@
     <form method="POST">
       {% csrf_token %}
 
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 2rem;">
+      <div style="display: grid; grid-template-columns: {% if needs_password and needs_2fa %}1fr 1fr{% else %}1fr{% endif %}; gap: 2rem;">
         
+        {% if needs_password %}
         <!-- Columna 1: Cambio Obligatorio de Contraseña -->
         <div>
-          <h2 style="font-size: 1rem; font-weight: 700; color: var(--text-main); margin-bottom: 1rem; display: flex; align-items: center; gap: 0.4rem;">
+          <h2 style="font-size: 1rem; font-weight: 700; color: var(--text-main); margin-bottom: 1rem;">
             1. Nueva Contraseña Segura
           </h2>
 
           <div class="form-group">
             <label class="form-label" for="new_password">Nueva Contraseña (mínimo 12 caracteres)</label>
-            <input type="password" id="new_password" name="new_password" class="form-input" required autocomplete="new-password">
+            <input type="password" id="new_password" name="new_password" class="form-input" required minlength="12" autocomplete="new-password">
           </div>
 
           <div class="form-group">
             <label class="form-label" for="confirm_password">Confirmar Nueva Contraseña</label>
-            <input type="password" id="confirm_password" name="confirm_password" class="form-input" required autocomplete="new-password">
+            <input type="password" id="confirm_password" name="confirm_password" class="form-input" required minlength="12" autocomplete="new-password">
           </div>
 
           <div style="background: rgba(13, 18, 31, 0.6); padding: 0.85rem; border-radius: 6px; border: 1px solid var(--border-dim); font-size: 0.75rem; color: var(--text-muted);">
             💡 <strong>Recomendación:</strong> Usa mayúsculas, minúsculas, números y símbolos para maximizar la resistencia criptográfica.
           </div>
         </div>
+        {% endif %}
 
+        {% if needs_2fa %}
         <!-- Columna 2: Enrolamiento 2FA Google Authenticator -->
         <div>
-          <h2 style="font-size: 1rem; font-weight: 700; color: var(--text-main); margin-bottom: 1rem; display: flex; align-items: center; gap: 0.4rem;">
-            2. Google Authenticator (2FA TOTP)
+          <h2 style="font-size: 1rem; font-weight: 700; color: var(--text-main); margin-bottom: 1rem;">
+            {% if needs_password %}2.{% else %}1.{% endif %} Google Authenticator (2FA TOTP)
           </h2>
 
           <div style="text-align: center; background: #ffffff; padding: 0.85rem; border-radius: 8px; display: inline-block; margin-bottom: 1rem;">
@@ -67,6 +76,7 @@
             <input type="text" id="token_2fa" name="token_2fa" class="form-input" required placeholder="123 456" maxlength="8" style="font-family: var(--font-mono); font-size: 1.1rem; letter-spacing: 0.15em;">
           </div>
         </div>
+        {% endif %}
 
       </div>
 

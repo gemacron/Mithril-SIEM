@@ -154,7 +154,16 @@ document.addEventListener('DOMContentLoaded', () => {
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
       body: formData
     })
-      .then(() => {
+      .then(async res => {
+        if (!res.ok) {
+          let errMsg = `Acción no permitida (HTTP ${res.status})`;
+          try {
+            const errData = await res.json();
+            if (errData && errData.message) errMsg = errData.message;
+          } catch (_) {}
+          alert(errMsg);
+          return;
+        }
         lastCandidatesSignature = '';
         fetchLiveStats();
         if (typeof closeCandidateInspectModal === 'function') {
@@ -171,12 +180,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (sig === lastNodesSignature) return;
     lastNodesSignature = sig;
 
+    const canManageNodes = Boolean(window.MITHRIL_PERMS && window.MITHRIL_PERMS.can_manage_nodes);
     if (!nodes || nodes.length === 0) {
       nodesTableBody.innerHTML = `
         <tr>
           <td colspan="3" style="text-align: center; color: var(--text-dim); padding: 1.5rem;">
-            No hay proxies dados de alta.<br>
-            <a href="/nodes/create/" style="color: var(--neon-cyan); font-size: 0.8rem;">+ Agregar tu primer proxy Nginx</a>
+            No hay proxies dados de alta.${canManageNodes ? '<br><a href="/nodes/create/" style="color: var(--neon-cyan); font-size: 0.8rem;">+ Agregar tu primer proxy Nginx</a>' : ''}
           </td>
         </tr>
       `;
@@ -228,6 +237,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    const canBlockIps = Boolean(window.MITHRIL_PERMS && window.MITHRIL_PERMS.can_block_ips);
     let html = '<div style="display: flex; flex-direction: column; gap: 0.75rem;">';
     candidates.forEach(c => {
       const scoreBadge = c.score >= 80 ? 'badge critical' : 'badge high';
@@ -236,6 +246,16 @@ document.addEventListener('DOMContentLoaded', () => {
       const payloadHtml = c.payload
         ? `<div style="font-size: 0.7rem; font-family: var(--font-mono); color: var(--neon-amber); background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.25); padding: 0.2rem 0.45rem; border-radius: 4px; margin-bottom: 0.65rem; word-break: break-all; white-space: pre-wrap;">⚡ ${c.payload}</div>`
         : '';
+      const actionButtonsHtml = canBlockIps
+        ? `
+            <button type="button" class="btn btn-crimson" style="flex: 1; justify-content: center; font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="submitCandidateDecisionAjax(event, ${c.id}, 'approve')">
+              🛑 Bloquear (24h)
+            </button>
+            <button type="button" class="btn btn-dim" style="font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="submitCandidateDecisionAjax(event, ${c.id}, 'dismiss')" title="Descartar">
+              ✕ Descartar
+            </button>
+          `
+        : `<span class="badge low" style="margin-left: auto; font-size: 0.68rem;">👁️ Solo lectura</span>`;
 
       html += `
         <div style="background: rgba(13, 18, 31, 0.7); border: 1px solid var(--border-dim); border-radius: 6px; padding: 0.85rem;">
@@ -249,16 +269,11 @@ document.addEventListener('DOMContentLoaded', () => {
             ${shortReason}
           </p>
           ${payloadHtml}
-          <div style="display: flex; gap: 0.4rem;">
+          <div style="display: flex; gap: 0.4rem; align-items: center;">
             <button type="button" class="btn btn-cyan" style="font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="openCandidateInspectModal(${c.id})" title="Ver qué intentó hacer y todos los datos de la petición">
               🔍 Info
             </button>
-            <button type="button" class="btn btn-crimson" style="flex: 1; justify-content: center; font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="submitCandidateDecisionAjax(event, ${c.id}, 'approve')">
-              🛑 Bloquear (24h)
-            </button>
-            <button type="button" class="btn btn-dim" style="font-size: 0.75rem; padding: 0.35rem 0.6rem;" onclick="submitCandidateDecisionAjax(event, ${c.id}, 'dismiss')" title="Descartar">
-              ✕ Descartar
-            </button>
+            ${actionButtonsHtml}
           </div>
         </div>
       `;

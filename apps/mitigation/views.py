@@ -2,11 +2,11 @@ import html
 import urllib.parse
 from datetime import timedelta
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from django.utils import timezone
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
+from apps.core.permissions import mithril_permission_required, mithril_any_permission_required
 from .models import BanCandidate, ActiveBan, IpReputation, NodeBanSync
 from apps.nodes.models import ProxyNode
 from apps.detection.models import SecurityEvent, TrafficLog
@@ -171,7 +171,7 @@ def _resolve_candidate_cf_info(c):
     c.cf_ray = meta.get('cf_ray', '')
     return meta
 
-@login_required
+@mithril_permission_required('can_view_threats')
 def candidates_list_view(request):
     sync_unbanned_threats_to_candidates(force=True)
     candidates = list(BanCandidate.objects.filter(status='PENDING').select_related('trigger_event', 'trigger_event__rule', 'trigger_event__node'))
@@ -179,7 +179,7 @@ def candidates_list_view(request):
         _resolve_candidate_cf_info(c)
     return render(request, 'mitigation/candidates.html', {'candidates': candidates})
 
-@login_required
+@mithril_any_permission_required(('can_view_threats', 'can_view_dashboard'), force_json=True)
 def candidate_inspect_api_view(request, candidate_id):
     """
     Devuelve toda la evidencia forense de un Candidato a Bloqueo:
@@ -278,7 +278,7 @@ def candidate_inspect_api_view(request, candidate_id):
         'recent_requests': recent_requests,
     })
 
-@login_required
+@mithril_permission_required('can_block_ips')
 def approve_candidate_view(request, candidate_id):
     if request.method != 'POST':
         return redirect('mitigation:candidates')
@@ -400,7 +400,7 @@ def approve_candidate_view(request, candidate_id):
     referer = request.META.get('HTTP_REFERER')
     return redirect(referer) if referer else redirect('mitigation:candidates')
 
-@login_required
+@mithril_permission_required('can_block_ips')
 def dismiss_candidate_view(request, candidate_id):
     if request.method != 'POST':
         return redirect('mitigation:candidates')
@@ -445,7 +445,7 @@ def dismiss_candidate_view(request, candidate_id):
     referer = request.META.get('HTTP_REFERER')
     return redirect(referer) if referer else redirect('mitigation:candidates')
 
-@login_required
+@mithril_permission_required('can_block_ips')
 def manual_ban_ip_view(request):
     """
     Permite al operador bloquear directamente cualquier IP atacante desde el modal de
@@ -569,7 +569,7 @@ def manual_ban_ip_view(request):
     referer = request.META.get('HTTP_REFERER')
     return redirect(referer) if referer else redirect('mitigation:active_bans')
 
-@login_required
+@mithril_permission_required('can_view_threats')
 def active_bans_list_view(request):
     # Expirar automáticamente bloqueos cuyo tiempo haya concluido
     ActiveBan.objects.filter(is_active=True, expires_at__isnull=False, expires_at__lte=timezone.now()).update(is_active=False)
@@ -583,7 +583,7 @@ def active_bans_list_view(request):
         'total_repelled': total_repelled,
     })
 
-@login_required
+@mithril_permission_required('can_revoke_bans')
 def revoke_ban_view(request, ban_id):
     if request.method != 'POST':
         return redirect('mitigation:active_bans')

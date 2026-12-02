@@ -19,12 +19,14 @@
     <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
       <a href="{% url 'reports:charts' %}?period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">📈 Ver Gráficos y Dataset IA</a>
       <a href="{% url 'reports:index' %}" class="btn btn-dim">← Explorador del Día y Auditoría</a>
+      {% if user_perms.can_export_reports %}
       <a href="{% url 'reports:export_csv' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-dim">
         📄 Exportar Serie (CSV)
       </a>
       <a href="{% url 'reports:export_json' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">
         📦 Exportar Informe Completo (JSON)
       </a>
+      {% endif %}
     </div>
   </div>
 
@@ -398,6 +400,7 @@
   <div class="panel">
     <div class="panel-header">
       <div class="panel-title"><span>⚙️</span> AUDITORÍA DEL SERVICIO PARALELO NOCTURNO (00:05 · Celery Beat)</div>
+      {% if user_perms.can_export_reports %}
       <form method="POST" action="{% url 'reports:trigger_rollup' %}" style="display: flex; align-items: center; gap: 0.6rem; margin: 0;">
         {% csrf_token %}
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.73rem; color: var(--text-muted); cursor: pointer;">
@@ -408,6 +411,7 @@
           ⚡ Consolidar Pendientes Ahora
         </button>
       </form>
+      {% endif %}
     </div>
     <div class="panel-body" style="padding: 0;">
       <table class="terminal-table">

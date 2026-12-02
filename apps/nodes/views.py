@@ -2,10 +2,10 @@ import os
 import json
 from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib import messages
+from apps.core.permissions import mithril_permission_required
 from .models import ProxyNode
 from apps.reports.models import AuditTrail
 
@@ -35,7 +35,7 @@ def download_bouncer_script_view(request):
     except Exception as e:
         return HttpResponse(f"# Error cargando mithril_bouncer.py: {e}\n", content_type='text/plain; charset=utf-8', status=500)
 
-@login_required
+@mithril_permission_required('can_view_nodes')
 def nodes_list_view(request):
     nodes = ProxyNode.objects.all()
     for n in nodes:
@@ -43,7 +43,7 @@ def nodes_list_view(request):
     host_ip = request.get_host().split(':')[0]
     return render(request, 'nodes/list.html', {'nodes': nodes, 'host_ip': host_ip})
 
-@login_required
+@mithril_permission_required('can_manage_nodes')
 def node_create_view(request):
     if request.method == 'POST':
         name = request.POST.get('name', '').strip()
@@ -77,7 +77,7 @@ def node_create_view(request):
 
     return render(request, 'nodes/create.html')
 
-@login_required
+@mithril_permission_required('can_manage_nodes')
 def node_configure_view(request, node_id):
     """
     Módulo de Configuración Integral de la Monitorización del Servidor Proxy
@@ -287,7 +287,7 @@ access_log syslog:server={host_ip}:{node.syslog_port},facility=local7,tag=nginx 
     }
     return render(request, 'nodes/configure.html', context)
 
-@login_required
+@mithril_permission_required('can_manage_nodes')
 def node_delete_view(request, node_id):
     node = get_object_or_404(ProxyNode, id=node_id)
     if request.method == 'POST':

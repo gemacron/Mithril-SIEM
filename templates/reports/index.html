@@ -20,6 +20,7 @@
     <a href="{% url 'reports:historical' %}" class="btn btn-dim">
       📊 Informes Históricos Mensual / Anual ({{ consolidated_days_count|default:"0" }}d)
     </a>
+    {% if user_perms.can_export_reports %}
     <a href="{% url 'reports:export_csv' %}?type=traffic" class="btn btn-dim">
       🌐 Exportar Tráfico HTTP (CSV)
     </a>
@@ -32,6 +33,7 @@
     <a href="{% url 'reports:export_json' %}?type=audit" class="btn btn-dim">
       📦 Exportar (JSON)
     </a>
+    {% endif %}
   </div>
 </div>
 
