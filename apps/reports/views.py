@@ -11,6 +11,7 @@ from apps.core.permissions import mithril_permission_required
 from .models import (
     AuditTrail,
     DimCalendarDay,
+    DimCountry,
     DimProxy,
     DailyRollupBatch,
     DailyNodeTrafficFact,
@@ -22,7 +23,40 @@ from .models import (
     SecurityDecisionFeedback,
 )
 from apps.detection.models import SecurityEvent, TrafficLog
-from apps.detection.engine import extract_log_ip_meta, resolve_geoip
+from apps.detection.engine import extract_log_ip_meta, resolve_geoip, ISO_COUNTRY_GEO_MAP
+
+
+def _country_display_name(code):
+    cc = str(code or '').strip().upper()
+    if not cc:
+        return ''
+    if cc == 'LAN':
+        return 'Red Interna (LAN)'
+    geo = ISO_COUNTRY_GEO_MAP.get(cc)
+    if geo and len(geo) >= 2:
+        return str(geo[1])
+    return cc
+
+
+def _get_available_countries():
+    """Retorna lista dinámica de países presentes en Data Warehouse y Reputación de IPs (sin hardcodear)."""
+    countries_map = {}
+    for c in DimCountry.objects.all():
+        code_u = str(c.code or '').strip().upper()
+        if code_u:
+            countries_map[code_u] = c.name or _country_display_name(code_u)
+    try:
+        from apps.mitigation.models import IpReputation
+        for cc in IpReputation.objects.exclude(country_code='').values_list('country_code', flat=True).distinct():
+            code_u = str(cc or '').strip().upper()
+            if code_u and code_u not in countries_map:
+                countries_map[code_u] = _country_display_name(code_u)
+    except Exception:
+        pass
+    return sorted(
+        [{'code': k, 'name': v} for k, v in countries_map.items()],
+        key=lambda x: (x['code'] == 'XX', x['name'].lower()),
+    )
 
 
 MONTH_NAMES_ES = [
@@ -66,6 +100,7 @@ def _build_historical_query_context(request):
         sel_quarter = ((today_local.month - 1) // 3) + 1
 
     sel_proxy_id = request.GET.get('proxy_id', '').strip()
+    sel_country = request.GET.get('country', '').strip().upper()
     raw_from = request.GET.get('date_from', '').strip()
     raw_to = request.GET.get('date_to', '').strip()
 
@@ -110,49 +145,147 @@ def _build_historical_query_context(request):
     attacker_facts_qs = DailyTopAttackerFact.objects.filter(calendar_day_id__in=day_dates)
     uri_facts_qs = DailyTopUriFact.objects.filter(calendar_day_id__in=day_dates, **proxy_filter)
 
-    kpis_raw = node_facts_qs.aggregate(
-        total_requests=Sum('total_requests'),
-        total_bytes=Sum('total_bytes_sent'),
-        avg_latency=Avg('avg_latency_ms'),
-        max_latency=Max('max_latency_ms'),
-        s2xx=Sum('status_2xx'),
-        s3xx=Sum('status_3xx'),
-        s4xx=Sum('status_4xx'),
-        s5xx=Sum('status_5xx'),
-        cf_reqs=Sum('cloudflare_requests'),
-        direct_reqs=Sum('direct_public_requests'),
-        lan_reqs=Sum('lan_requests'),
-        threat_reqs=Sum('threat_requests'),
-        sec_events=Sum('security_events_count'),
-        ban_cands=Sum('ban_candidates_count'),
-        bans_created=Sum('bans_created_count'),
-        blocked_hits=Sum('blocked_attempts_count'),
-        days_with_data=Count('calendar_day_id', distinct=True),
-    )
-    kpis = {
-        'total_requests': int(kpis_raw['total_requests'] or 0),
-        'total_bytes': int(kpis_raw['total_bytes'] or 0),
-        'total_bytes_human': _format_bytes(kpis_raw['total_bytes'] or 0),
-        'avg_latency': round(float(kpis_raw['avg_latency'] or 0.0), 2),
-        'max_latency': round(float(kpis_raw['max_latency'] or 0.0), 2),
-        's2xx': int(kpis_raw['s2xx'] or 0),
-        's3xx': int(kpis_raw['s3xx'] or 0),
-        's4xx': int(kpis_raw['s4xx'] or 0),
-        's5xx': int(kpis_raw['s5xx'] or 0),
-        'errors_4xx_5xx': int((kpis_raw['s4xx'] or 0) + (kpis_raw['s5xx'] or 0)),
-        'cf_reqs': int(kpis_raw['cf_reqs'] or 0),
-        'direct_reqs': int(kpis_raw['direct_reqs'] or 0),
-        'lan_reqs': int(kpis_raw['lan_reqs'] or 0),
-        'threat_reqs': int(kpis_raw['threat_reqs'] or 0),
-        'sec_events': int(kpis_raw['sec_events'] or 0),
-        'ban_cands': int(kpis_raw['ban_cands'] or 0),
-        'bans_created': int(kpis_raw['bans_created'] or 0),
-        'blocked_hits': int(kpis_raw['blocked_hits'] or 0),
-        'days_with_data': int(kpis_raw['days_with_data'] or 0),
-    }
+    sel_country_name = ''
+    if sel_country:
+        c_obj = DimCountry.objects.filter(code__iexact=sel_country).first()
+        sel_country = c_obj.code if c_obj else sel_country
+        sel_country_name = c_obj.name if c_obj else _country_display_name(sel_country)
+        period_label = f"{period_label} · 🌍 {sel_country_name} ({sel_country})"
+        country_facts_qs = country_facts_qs.filter(country_id__iexact=sel_country)
+        attacker_facts_qs = attacker_facts_qs.filter(country_id__iexact=sel_country)
+
+    if sel_country:
+        c_kpis = country_facts_qs.aggregate(
+            total_requests=Sum('total_requests'),
+            total_bytes=Sum('bytes_sent'),
+            threat_reqs=Sum('threat_requests'),
+            days_with_data=Count('calendar_day_id', distinct=True),
+        )
+        a_kpis = attacker_facts_qs.aggregate(
+            err_reqs=Sum('error_requests'),
+            sec_events=Sum('security_events_count'),
+            bans_created=Count('client_ip', filter=Q(was_banned=True), distinct=True),
+        )
+        kpis = {
+            'total_requests': int(c_kpis['total_requests'] or 0),
+            'total_bytes': int(c_kpis['total_bytes'] or 0),
+            'total_bytes_human': _format_bytes(c_kpis['total_bytes'] or 0),
+            'avg_latency': 0.0,
+            'max_latency': 0.0,
+            's2xx': max(0, int(c_kpis['total_requests'] or 0) - int(a_kpis['err_reqs'] or 0)),
+            's3xx': 0,
+            's4xx': int(a_kpis['err_reqs'] or 0),
+            's5xx': 0,
+            'errors_4xx_5xx': int(a_kpis['err_reqs'] or 0),
+            'cf_reqs': 0,
+            'direct_reqs': int(c_kpis['total_requests'] or 0) if sel_country != 'LAN' else 0,
+            'lan_reqs': int(c_kpis['total_requests'] or 0) if sel_country == 'LAN' else 0,
+            'threat_reqs': int(c_kpis['threat_reqs'] or 0),
+            'sec_events': int(a_kpis['sec_events'] or 0),
+            'ban_cands': 0,
+            'bans_created': int(a_kpis['bans_created'] or 0),
+            'blocked_hits': 0,
+            'days_with_data': int(c_kpis['days_with_data'] or 0),
+        }
+    else:
+        kpis_raw = node_facts_qs.aggregate(
+            total_requests=Sum('total_requests'),
+            total_bytes=Sum('total_bytes_sent'),
+            avg_latency=Avg('avg_latency_ms'),
+            max_latency=Max('max_latency_ms'),
+            s2xx=Sum('status_2xx'),
+            s3xx=Sum('status_3xx'),
+            s4xx=Sum('status_4xx'),
+            s5xx=Sum('status_5xx'),
+            cf_reqs=Sum('cloudflare_requests'),
+            direct_reqs=Sum('direct_public_requests'),
+            lan_reqs=Sum('lan_requests'),
+            threat_reqs=Sum('threat_requests'),
+            sec_events=Sum('security_events_count'),
+            ban_cands=Sum('ban_candidates_count'),
+            bans_created=Sum('bans_created_count'),
+            blocked_hits=Sum('blocked_attempts_count'),
+            days_with_data=Count('calendar_day_id', distinct=True),
+        )
+        kpis = {
+            'total_requests': int(kpis_raw['total_requests'] or 0),
+            'total_bytes': int(kpis_raw['total_bytes'] or 0),
+            'total_bytes_human': _format_bytes(kpis_raw['total_bytes'] or 0),
+            'avg_latency': round(float(kpis_raw['avg_latency'] or 0.0), 2),
+            'max_latency': round(float(kpis_raw['max_latency'] or 0.0), 2),
+            's2xx': int(kpis_raw['s2xx'] or 0),
+            's3xx': int(kpis_raw['s3xx'] or 0),
+            's4xx': int(kpis_raw['s4xx'] or 0),
+            's5xx': int(kpis_raw['s5xx'] or 0),
+            'errors_4xx_5xx': int((kpis_raw['s4xx'] or 0) + (kpis_raw['s5xx'] or 0)),
+            'cf_reqs': int(kpis_raw['cf_reqs'] or 0),
+            'direct_reqs': int(kpis_raw['direct_reqs'] or 0),
+            'lan_reqs': int(kpis_raw['lan_reqs'] or 0),
+            'threat_reqs': int(kpis_raw['threat_reqs'] or 0),
+            'sec_events': int(kpis_raw['sec_events'] or 0),
+            'ban_cands': int(kpis_raw['ban_cands'] or 0),
+            'bans_created': int(kpis_raw['bans_created'] or 0),
+            'blocked_hits': int(kpis_raw['blocked_hits'] or 0),
+            'days_with_data': int(kpis_raw['days_with_data'] or 0),
+        }
 
     # Serie temporal (mes a mes en informe anual; día a día en los demás periodos)
-    if period == 'annual':
+    if sel_country:
+        if period == 'annual':
+            ts_raw = list(
+                country_facts_qs.values('calendar_day__month')
+                .annotate(reqs=Sum('total_requests'), threats=Sum('threat_requests'), bytes_s=Sum('bytes_sent'))
+                .order_by('calendar_day__month')
+            )
+            ev_m_map = {
+                r['calendar_day__month']: (int(r['errs'] or 0), int(r['events'] or 0), int(r['bans'] or 0))
+                for r in attacker_facts_qs.values('calendar_day__month').annotate(
+                    errs=Sum('error_requests'),
+                    events=Sum('security_events_count'),
+                    bans=Count('id', filter=Q(was_banned=True)),
+                )
+            }
+            time_series = [
+                {
+                    'label': f"{MONTH_NAME_MAP.get(r['calendar_day__month'], r['calendar_day__month'])} {sel_year}",
+                    'key': f"{sel_year}-{int(r['calendar_day__month']):02d}",
+                    'reqs': int(r['reqs'] or 0),
+                    'threats': int(r['threats'] or 0),
+                    'events': ev_m_map.get(r['calendar_day__month'], (0, 0, 0))[1],
+                    'errs': ev_m_map.get(r['calendar_day__month'], (0, 0, 0))[0],
+                    'bytes_human': _format_bytes(r['bytes_s'] or 0),
+                    'bans': ev_m_map.get(r['calendar_day__month'], (0, 0, 0))[2],
+                }
+                for r in ts_raw
+            ]
+        else:
+            ts_raw = list(
+                country_facts_qs.values('calendar_day_id')
+                .annotate(reqs=Sum('total_requests'), threats=Sum('threat_requests'), bytes_s=Sum('bytes_sent'))
+                .order_by('calendar_day_id')
+            )
+            ev_d_map = {
+                r['calendar_day_id']: (int(r['errs'] or 0), int(r['events'] or 0), int(r['bans'] or 0))
+                for r in attacker_facts_qs.values('calendar_day_id').annotate(
+                    errs=Sum('error_requests'),
+                    events=Sum('security_events_count'),
+                    bans=Count('id', filter=Q(was_banned=True)),
+                )
+            }
+            time_series = [
+                {
+                    'label': r['calendar_day_id'].isoformat(),
+                    'key': r['calendar_day_id'].isoformat(),
+                    'reqs': int(r['reqs'] or 0),
+                    'threats': int(r['threats'] or 0),
+                    'events': ev_d_map.get(r['calendar_day_id'], (0, 0, 0))[1],
+                    'errs': ev_d_map.get(r['calendar_day_id'], (0, 0, 0))[0],
+                    'bytes_human': _format_bytes(r['bytes_s'] or 0),
+                    'bans': ev_d_map.get(r['calendar_day_id'], (0, 0, 0))[2],
+                }
+                for r in ts_raw
+            ]
+    elif period == 'annual':
         ts_raw = list(
             node_facts_qs.values('calendar_day__month')
             .annotate(
@@ -212,27 +345,49 @@ def _build_historical_query_context(request):
         row['pct_bar'] = max(2, round((row['reqs'] / max_ts_reqs) * 100)) if row['reqs'] > 0 else 0
 
     # Desglose por Nodo Proxy (JOIN con DimProxy)
-    by_proxy = list(
-        node_facts_qs.values('proxy__id', 'proxy__name', 'proxy__ip_address', 'proxy__location_label')
-        .annotate(
-            reqs=Sum('total_requests'),
-            bytes_s=Sum('total_bytes_sent'),
-            avg_lat=Avg('avg_latency_ms'),
-            s2xx=Sum('status_2xx'),
-            s4xx=Sum('status_4xx'),
-            s5xx=Sum('status_5xx'),
-            cf_reqs=Sum('cloudflare_requests'),
-            direct_reqs=Sum('direct_public_requests'),
-            lan_reqs=Sum('lan_requests'),
-            threats=Sum('threat_requests'),
-            events=Sum('security_events_count'),
-            blocked_hits=Sum('blocked_attempts_count'),
+    if sel_country:
+        by_proxy = list(
+            country_facts_qs.values('proxy__id', 'proxy__name', 'proxy__ip_address', 'proxy__location_label')
+            .annotate(
+                reqs=Sum('total_requests'),
+                bytes_s=Sum('bytes_sent'),
+                threats=Sum('threat_requests'),
+            )
+            .order_by('-reqs')
         )
-        .order_by('-reqs')
-    )
-    for row in by_proxy:
-        row['bytes_human'] = _format_bytes(row['bytes_s'] or 0)
-        row['avg_lat'] = round(float(row['avg_lat'] or 0.0), 2)
+        for row in by_proxy:
+            row['bytes_human'] = _format_bytes(row['bytes_s'] or 0)
+            row['avg_lat'] = 0.0
+            row['s2xx'] = row['reqs']
+            row['s4xx'] = 0
+            row['s5xx'] = 0
+            row['cf_reqs'] = 0
+            row['direct_reqs'] = row['reqs'] if sel_country != 'LAN' else 0
+            row['lan_reqs'] = row['reqs'] if sel_country == 'LAN' else 0
+            row['events'] = row['threats']
+            row['blocked_hits'] = 0
+    else:
+        by_proxy = list(
+            node_facts_qs.values('proxy__id', 'proxy__name', 'proxy__ip_address', 'proxy__location_label')
+            .annotate(
+                reqs=Sum('total_requests'),
+                bytes_s=Sum('total_bytes_sent'),
+                avg_lat=Avg('avg_latency_ms'),
+                s2xx=Sum('status_2xx'),
+                s4xx=Sum('status_4xx'),
+                s5xx=Sum('status_5xx'),
+                cf_reqs=Sum('cloudflare_requests'),
+                direct_reqs=Sum('direct_public_requests'),
+                lan_reqs=Sum('lan_requests'),
+                threats=Sum('threat_requests'),
+                events=Sum('security_events_count'),
+                blocked_hits=Sum('blocked_attempts_count'),
+            )
+            .order_by('-reqs')
+        )
+        for row in by_proxy:
+            row['bytes_human'] = _format_bytes(row['bytes_s'] or 0)
+            row['avg_lat'] = round(float(row['avg_lat'] or 0.0), 2)
 
     # Curva horaria agregada (00..23h)
     hourly_map = {
@@ -311,6 +466,7 @@ def _build_historical_query_context(request):
         reverse=True,
     )
     available_proxies = list(DimProxy.objects.all())
+    available_countries = list(DimCountry.objects.order_by('name'))
     recent_batches = list(DailyRollupBatch.objects.select_related('calendar_day').order_by('-calendar_day_id')[:15])
 
     return {
@@ -320,12 +476,15 @@ def _build_historical_query_context(request):
         'sel_month': sel_month,
         'sel_quarter': sel_quarter,
         'sel_proxy_id': sel_proxy_id,
+        'sel_country': sel_country,
+        'sel_country_name': sel_country_name,
         'date_from': raw_from,
         'date_to': raw_to,
         'available_years': available_years,
         'month_choices': MONTH_NAMES_ES,
         'quarter_choices': [(1, 'Q1 (Ene–Mar)'), (2, 'Q2 (Abr–Jun)'), (3, 'Q3 (Jul–Sep)'), (4, 'Q4 (Oct–Dic)')],
         'available_proxies': available_proxies,
+        'available_countries': available_countries,
         'kpis': kpis,
         'time_series': time_series,
         'by_proxy': by_proxy,
@@ -356,6 +515,8 @@ def charts_dashboard_view(request):
     fb_qs = SecurityDecisionFeedback.objects.select_related('rule_dim', 'proxy', 'country', 'reviewer_user')
     if ctx['sel_proxy_id'].isdigit():
         fb_qs = fb_qs.filter(proxy_id=int(ctx['sel_proxy_id']))
+    if ctx.get('sel_country'):
+        fb_qs = fb_qs.filter(country_id__iexact=ctx['sel_country'])
 
     fb_counts_raw = {
         r['decision_label']: int(r['cnt'])
@@ -493,6 +654,7 @@ def reports_index_view(request):
     search_ip = request.GET.get('ip', '').strip()
     search_uri = request.GET.get('uri', '').strip()
     search_status = request.GET.get('status', '').strip()
+    search_country = request.GET.get('country', '').strip()
     hide_local = request.GET.get('hide_local', '0') == '1'
 
     is_exact_ip = False
@@ -503,19 +665,40 @@ def reports_index_view(request):
         except ValueError:
             is_exact_ip = False
 
+    search_country_code = ''
+    search_country_label = ''
+    if search_country:
+        sc_up = search_country.upper()
+        c_dim = DimCountry.objects.filter(Q(code__iexact=sc_up) | Q(name__iexact=search_country)).first()
+        if c_dim:
+            search_country_code = c_dim.code
+            search_country_label = f"{c_dim.name} ({c_dim.code})"
+        elif len(sc_up) <= 4 and sc_up.isalpha():
+            search_country_code = sc_up
+            search_country_label = f"{_country_display_name(sc_up)} ({sc_up})"
+        else:
+            search_country_label = search_country
+
     traffic_qs = TrafficLog.objects.select_related('node').all()
     if search_ip:
         if is_exact_ip:
             traffic_qs = traffic_qs.filter(client_ip=search_ip)
         else:
             traffic_qs = traffic_qs.filter(client_ip__icontains=search_ip)
-    elif hide_local:
+    elif hide_local and search_country_code != 'LAN':
         traffic_qs = (
             traffic_qs.exclude(client_ip__startswith='192.168.')
             .exclude(client_ip__startswith='10.')
             .exclude(client_ip__startswith='127.')
             .exclude(client_ip__startswith='169.254.')
         )
+    if search_country:
+        if search_country_code:
+            traffic_qs = traffic_qs.filter(country_code__iexact=search_country_code)
+        else:
+            traffic_qs = traffic_qs.filter(
+                Q(country_code__iexact=search_country) | Q(country_name__icontains=search_country)
+            )
     if search_uri:
         traffic_qs = traffic_qs.filter(uri__icontains=search_uri)
     if search_status.isdigit():
@@ -536,7 +719,7 @@ def reports_index_view(request):
         return False
 
     total_traffic_count = traffic_qs.count()
-    traffic_limit = 250 if search_ip else 100
+    traffic_limit = 250 if (search_ip or search_country) else 100
     recent_traffic = list(traffic_qs[:traffic_limit])
     for log in recent_traffic:
         meta = extract_log_ip_meta(log.client_ip, log.raw_headers)
@@ -597,8 +780,26 @@ def reports_index_view(request):
             'feedbacks': fb_rows,
         }
 
+    if search_country:
+        from apps.mitigation.models import IpReputation
+        if search_country_code:
+            country_rep_ips = list(
+                IpReputation.objects.filter(country_code__iexact=search_country_code)
+                .values_list('client_ip', flat=True)[:2000]
+            )
+            events_qs = events_qs.filter(
+                Q(details__country_code__iexact=search_country_code)
+                | Q(details__cf_country__iexact=search_country_code)
+                | Q(client_ip__in=country_rep_ips)
+            )
+        else:
+            events_qs = events_qs.filter(
+                Q(details__country_name__icontains=search_country)
+                | Q(details__country_code__iexact=search_country)
+            )
+
     audit_records = list(audit_qs[:100 if search_ip else 50])
-    recent_events = list(events_qs[:150 if search_ip else 50])
+    recent_events = list(events_qs[:150 if (search_ip or search_country) else 50])
     for ev in recent_events:
         ev_d = ev.details if isinstance(ev.details, dict) else {}
         meta = extract_log_ip_meta(ev.client_ip, ev_d)
@@ -611,6 +812,7 @@ def reports_index_view(request):
         ev.req_log_id = ev_d.get('log_id')
 
     consolidated_days_count = DailyRollupBatch.objects.filter(status__in=('COMPLETED', 'PURGED')).count()
+    available_countries = _get_available_countries()
 
     return render(request, 'reports/index.html', {
         'audit_records': audit_records,
@@ -619,9 +821,12 @@ def reports_index_view(request):
         'total_traffic_count': total_traffic_count,
         'consolidated_days_count': consolidated_days_count,
         'ip_forensic_summary': ip_forensic_summary,
+        'available_countries': available_countries,
         'search_ip': search_ip,
         'search_uri': search_uri,
         'search_status': search_status,
+        'search_country': search_country_code or search_country,
+        'search_country_label': search_country_label,
         'hide_local': hide_local,
     })
 
@@ -677,7 +882,20 @@ def export_csv_view(request):
             ])
     elif data_type == 'events':
         writer.writerow(['ID', 'Fecha', 'Severidad', 'IP Atacante', 'Regla', 'Carga Coincidente', 'Nodo'])
-        events = SecurityEvent.objects.select_related('rule', 'node').all()[:2000]
+        events_qs = SecurityEvent.objects.select_related('rule', 'node').all()
+        exp_ip = request.GET.get('ip', '').strip()
+        exp_country = request.GET.get('country', '').strip().upper()
+        if exp_ip:
+            events_qs = events_qs.filter(client_ip__icontains=exp_ip)
+        if exp_country:
+            from apps.mitigation.models import IpReputation
+            c_ips = list(IpReputation.objects.filter(country_code__iexact=exp_country).values_list('client_ip', flat=True)[:2000])
+            events_qs = events_qs.filter(
+                Q(details__country_code__iexact=exp_country)
+                | Q(details__cf_country__iexact=exp_country)
+                | Q(client_ip__in=c_ips)
+            )
+        events = events_qs[:2000]
         for e in events:
             writer.writerow([
                 e.id,
@@ -690,7 +908,27 @@ def export_csv_view(request):
             ])
     elif data_type == 'traffic':
         writer.writerow(['ID', 'Fecha', 'IP Cliente', 'País', 'Método', 'URI', 'Query', 'Código HTTP', 'Bytes', 'Latencia (ms)', 'User-Agent', 'Nodo Proxy'])
-        logs = TrafficLog.objects.select_related('node').all()[:5000]
+        logs_qs = TrafficLog.objects.select_related('node').all()
+        exp_ip = request.GET.get('ip', '').strip()
+        exp_uri = request.GET.get('uri', '').strip()
+        exp_status = request.GET.get('status', '').strip()
+        exp_country = request.GET.get('country', '').strip()
+        if exp_ip:
+            try:
+                ipaddress.ip_address(exp_ip)
+                logs_qs = logs_qs.filter(client_ip=exp_ip)
+            except ValueError:
+                logs_qs = logs_qs.filter(client_ip__icontains=exp_ip)
+        if exp_uri:
+            logs_qs = logs_qs.filter(uri__icontains=exp_uri)
+        if exp_status.isdigit():
+            logs_qs = logs_qs.filter(status_code=int(exp_status))
+        if exp_country:
+            if len(exp_country) <= 4 and exp_country.isalpha():
+                logs_qs = logs_qs.filter(country_code__iexact=exp_country)
+            else:
+                logs_qs = logs_qs.filter(Q(country_code__iexact=exp_country) | Q(country_name__icontains=exp_country))
+        logs = logs_qs[:5000]
         for l in logs:
             writer.writerow([
                 l.id,

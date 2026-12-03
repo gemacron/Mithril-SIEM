@@ -17,13 +17,13 @@
     </div>
 
     <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
-      <a href="{% url 'reports:charts' %}?period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">📈 Ver Gráficos y Dataset IA</a>
-      <a href="{% url 'reports:index' %}" class="btn btn-dim">← Explorador del Día y Auditoría</a>
+      <a href="{% url 'reports:charts' %}?period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&country={{ sel_country }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">📈 Ver Gráficos y Dataset IA</a>
+      <a href="{% url 'reports:index' %}{% if sel_country %}?country={{ sel_country }}{% endif %}" class="btn btn-dim">← Explorador del Día y Auditoría</a>
       {% if user_perms.can_export_reports %}
-      <a href="{% url 'reports:export_csv' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-dim">
+      <a href="{% url 'reports:export_csv' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&country={{ sel_country }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-dim">
         📄 Exportar Serie (CSV)
       </a>
-      <a href="{% url 'reports:export_json' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">
+      <a href="{% url 'reports:export_json' %}?type=historical&period={{ period }}&year={{ sel_year }}&month={{ sel_month }}&quarter={{ sel_quarter }}&proxy_id={{ sel_proxy_id }}&country={{ sel_country }}&date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-cyan">
         📦 Exportar Informe Completo (JSON)
       </a>
       {% endif %}
@@ -92,6 +92,16 @@
             <option value="">Todos los Proxies</option>
             {% for p in available_proxies %}
               <option value="{{ p.id }}" {% if sel_proxy_id == p.id|stringformat:"s" %}selected{% endif %}>{{ p.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0; min-width: 190px;">
+          <label class="form-label" for="countrySelect">🌍 País / Origen</label>
+          <select id="countrySelect" name="country" class="form-input">
+            <option value="">Todos los Países</option>
+            {% for c in available_countries %}
+              <option value="{{ c.code }}" {% if sel_country == c.code %}selected{% endif %}>{{ c.name }} ({{ c.code }})</option>
             {% endfor %}
           </select>
         </div>
@@ -272,7 +282,11 @@
           <tbody>
             {% for c in top_countries %}
             <tr>
-              <td><span class="badge low">{{ c.country__code }}</span> {{ c.country__name }}</td>
+              <td>
+                <a href="{% url 'reports:index' %}?country={{ c.country__code|urlencode }}" style="text-decoration: none; color: inherit;" title="Ver tráfico e incidentes detallados de {{ c.country__name }}">
+                  <span class="badge low">{{ c.country__code }}</span> {{ c.country__name }}
+                </a>
+              </td>
               <td style="color: var(--neon-cyan);">{{ c.reqs }}</td>
               <td style="color: {% if c.threats > 0 %}var(--neon-crimson){% else %}var(--text-dim){% endif %};">{{ c.threats }}</td>
               <td style="color: var(--text-dim);">{{ c.bytes_human }}</td>

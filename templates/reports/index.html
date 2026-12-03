@@ -21,13 +21,13 @@
       📊 Informes Históricos Mensual / Anual ({{ consolidated_days_count|default:"0" }}d)
     </a>
     {% if user_perms.can_export_reports %}
-    <a href="{% url 'reports:export_csv' %}?type=traffic" class="btn btn-dim">
+    <a href="{% url 'reports:export_csv' %}?type=traffic&ip={{ search_ip|urlencode }}&uri={{ search_uri|urlencode }}&status={{ search_status|urlencode }}&country={{ search_country|urlencode }}" class="btn btn-dim">
       🌐 Exportar Tráfico HTTP (CSV)
     </a>
     <a href="{% url 'reports:export_csv' %}?type=audit" class="btn btn-dim">
       📄 Exportar Auditoría (CSV)
     </a>
-    <a href="{% url 'reports:export_csv' %}?type=events" class="btn btn-dim">
+    <a href="{% url 'reports:export_csv' %}?type=events&ip={{ search_ip|urlencode }}&country={{ search_country|urlencode }}" class="btn btn-dim">
       🚨 Exportar Incidentes (CSV)
     </a>
     <a href="{% url 'reports:export_json' %}?type=audit" class="btn btn-dim">
@@ -127,15 +127,21 @@
 
   <div class="panel-body">
     <form method="GET" style="display: flex; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; align-items: center;">
-      <input type="text" name="ip" value="{{ search_ip }}" placeholder="Filtrar por IP (ej. 192.168.1.50)" class="form-input" style="max-width: 240px;">
-      <input type="text" name="uri" value="{{ search_uri }}" placeholder="Filtrar por ruta URI (ej. /login)" class="form-input" style="max-width: 260px;">
-      <input type="text" name="status" value="{{ search_status }}" placeholder="Código HTTP (ej. 404)" class="form-input" style="max-width: 170px;">
+      <input type="text" name="ip" value="{{ search_ip }}" placeholder="Filtrar por IP (ej. 192.168.1.50)" class="form-input" style="max-width: 220px;">
+      <select name="country" class="form-input" style="max-width: 220px;" title="Filtrar tráfico e incidentes por país de origen">
+        <option value="">🌍 Todos los Países</option>
+        {% for c in available_countries %}
+          <option value="{{ c.code }}" {% if search_country|upper == c.code|upper %}selected{% endif %}>{{ c.name }} ({{ c.code }})</option>
+        {% endfor %}
+      </select>
+      <input type="text" name="uri" value="{{ search_uri }}" placeholder="Filtrar por ruta URI (ej. /login)" class="form-input" style="max-width: 240px;">
+      <input type="text" name="status" value="{{ search_status }}" placeholder="Código HTTP (ej. 404)" class="form-input" style="max-width: 155px;">
       <label style="display: flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.74rem; font-family: var(--font-mono); color: var(--neon-cyan); background: rgba(0, 229, 255, 0.08); border: 1px solid rgba(0, 229, 255, 0.35); padding: 0.4rem 0.65rem; border-radius: 4px; user-select: none;">
         <input type="checkbox" name="hide_local" value="1" {% if hide_local %}checked{% endif %} style="accent-color: var(--neon-cyan); cursor: pointer;">
         <span>🛡️ Ocultar IPs Locales / Balanceador</span>
       </label>
       <button type="submit" class="btn btn-cyan">🔍 Filtrar Registros</button>
-      {% if search_ip or search_uri or search_status or not hide_local %}
+      {% if search_ip or search_uri or search_status or search_country or hide_local %}
       <a href="{% url 'reports:index' %}" class="btn btn-dim">Restablecer</a>
       {% endif %}
     </form>
@@ -260,7 +266,14 @@
 <div class="panel" style="margin-top: 1.5rem;">
   <div class="panel-header">
     <div class="panel-title">
-      <span>🚨</span> {% if search_ip %}INCIDENTES DETECTADOS PARA <code style="color: var(--neon-cyan);">{{ search_ip }}</code>{% else %}ÚLTIMOS INCIDENTES DETECTADOS POR HEURÍSTICA{% endif %}
+      <span>🚨</span>
+      {% if search_ip or search_country_label %}
+        INCIDENTES DETECTADOS
+        {% if search_ip %} — IP: <code style="color: var(--neon-cyan);">{{ search_ip }}</code>{% endif %}
+        {% if search_country_label %} — 🌍 <code style="color: var(--neon-amber);">{{ search_country_label }}</code>{% endif %}
+      {% else %}
+        ÚLTIMOS INCIDENTES DETECTADOS POR HEURÍSTICA
+      {% endif %}
     </div>
     <span class="badge critical">{{ recent_events|length }} INCIDENTES</span>
   </div>
