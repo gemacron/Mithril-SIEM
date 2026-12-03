@@ -20,7 +20,7 @@ from apps.detection.engine import (
     sync_unbanned_threats_to_candidates,
     invalidate_reputation_cache,
 )
-from apps.reports.models import AuditTrail
+from apps.reports.models import AuditTrail, DailyTopAttackerFact, SecurityDecisionFeedback
 from apps.reports.warehouse import record_security_decision_feedback
 from apps.notifications.services import (
     send_telegram_alert,
@@ -581,6 +581,329 @@ def active_bans_list_view(request):
     return render(request, 'mitigation/active_bans.html', {
         'bans': bans,
         'total_repelled': total_repelled,
+    })
+
+@mithril_permission_required('can_view_threats', force_json=True)
+def ban_inspect_api_view(request, ban_id):
+    """
+    Devuelve el dossier forense completo de una IP bloqueada para analizar TODO lo que intentó:
+    - Datos del bloqueo activo, motivo, operador y contadores de intentos repelidos por cada proxy
+    - Regla/evidencia detonante y captura Raw HTTP interactiva
+    - Todos los SecurityEvent históricos de la IP (nunca purgados)
+    - Peticiones HTTP en TrafficLog (y reconstrucción desde Archivo Forense si ya hubo purga nocturna)
+    - Snapshots permanentes de SecurityDecisionFeedback, actividad histórica diaria (Data Warehouse) y AuditTrail
+    """
+    ban = get_object_or_404(
+        ActiveBan.objects.select_related('approved_by', 'revoked_by').prefetch_related('sync_records', 'sync_records__node'),
+        id=ban_id,
+    )
+    ip_str = ban.client_ip
+    reputation = IpReputation.objects.filter(client_ip=ip_str).first()
+
+    # 1. Eventos de seguridad (permanentes, nunca purgados)
+    events_base_qs = SecurityEvent.objects.filter(client_ip=ip_str).select_related('rule', 'node').order_by('-created_at')
+    total_security_events = events_base_qs.count()
+    events_objs = list(events_base_qs[:120])
+
+    # 2. TrafficLog vivo por índice compuesto (client_ip, created_at)
+    logs_base_qs = TrafficLog.objects.filter(client_ip=ip_str).select_related('node').order_by('-id')
+    total_traffic_logs_live = logs_base_qs.count()
+    logs_objs = list(logs_base_qs[:150])
+    logs_by_id = {l.id: l for l in logs_objs}
+
+    # Recuperar por PK cualquier TrafficLog referenciado por SecurityEvent que aún exista y no esté en los 150 más recientes
+    missing_log_ids = []
+    for ev in events_objs:
+        if isinstance(ev.details, dict) and ev.details.get('log_id'):
+            lid = ev.details.get('log_id')
+            if isinstance(lid, int) and lid not in logs_by_id:
+                missing_log_ids.append(lid)
+    if missing_log_ids:
+        for extra_log in TrafficLog.objects.filter(id__in=missing_log_ids[:40]).select_related('node'):
+            logs_by_id[extra_log.id] = extra_log
+
+    # 3. Snapshots permanentes de SecurityDecisionFeedback (sobreviven a la purga nocturna)
+    feedback_objs = list(
+        SecurityDecisionFeedback.objects.filter(client_ip=ip_str)
+        .select_related('rule_dim', 'proxy', 'country', 'reviewer_user')
+        .order_by('-created_at')[:30]
+    )
+
+    # 4. Historial diario consolidado (Data Warehouse)
+    hist_days_objs = list(
+        DailyTopAttackerFact.objects.filter(client_ip=ip_str)
+        .select_related('country')
+        .order_by('-calendar_day_id')[:60]
+    )
+    historical_days = []
+    hist_total_reqs = 0
+    hist_total_errs = 0
+    hist_total_events = 0
+    for hd in hist_days_objs:
+        hist_total_reqs += int(hd.total_requests or 0)
+        hist_total_errs += int(hd.error_requests or 0)
+        hist_total_events += int(hd.security_events_count or 0)
+        historical_days.append({
+            'date': hd.calendar_day_id.isoformat(),
+            'total_requests': int(hd.total_requests or 0),
+            'error_requests': int(hd.error_requests or 0),
+            'security_events_count': int(hd.security_events_count or 0),
+            'max_risk_score': int(hd.max_risk_score or 0),
+            'was_banned': bool(hd.was_banned),
+            'country_code': hd.country_id or '',
+            'country_name': hd.country.name if hd.country else '',
+        })
+
+    # 5. Historial de candidatos y auditoría de operadores
+    candidates_objs = list(
+        BanCandidate.objects.filter(client_ip=ip_str)
+        .select_related('trigger_event', 'trigger_event__rule', 'reviewed_by')
+        .order_by('-created_at')[:20]
+    )
+    audit_objs = list(
+        AuditTrail.objects.filter(target__icontains=ip_str)
+        .select_related('user')
+        .order_by('-created_at')[:40]
+    )
+
+    # Construir lista de peticiones forenses (TrafficLog vivo + reconstrucción desde SecurityEvent / Snapshot si hubo purga)
+    all_requests = []
+    seen_req_keys = set()
+
+    for l in logs_objs:
+        rd = _build_request_dict(log_obj=l)
+        rd['source'] = 'LIVE_LOG'
+        rd['is_threat_row'] = bool(isinstance(l.raw_headers, dict) and l.raw_headers.get('is_threat'))
+        all_requests.append(rd)
+        seen_req_keys.add(('log', l.id))
+
+    events_list = []
+    for ev in events_objs:
+        ev_details = ev.details if isinstance(ev.details, dict) else {}
+        ev_ts = timezone.localtime(ev.created_at).strftime('%Y-%m-%d %H:%M:%S')
+        matched_log = logs_by_id.get(ev_details.get('log_id'))
+        ev_req = _build_request_dict(
+            log_obj=matched_log,
+            fallback_details=ev_details,
+            client_ip=ip_str,
+            node_name=ev.node.name if ev.node else ev_details.get('node', 'Direct'),
+            created_at_str=ev_ts,
+        )
+        ev_req['source'] = 'LIVE_LOG' if matched_log else 'SECURITY_EVENT'
+        ev_req['is_threat_row'] = True
+        events_list.append({
+            'id': ev.id,
+            'timestamp': ev_ts,
+            'rule_code': ev.rule.code if ev.rule else 'HEURISTIC',
+            'rule_name': ev.rule.name if ev.rule else 'Detección Heurística',
+            'rule_description': ev.rule.description if ev.rule else '',
+            'severity': ev.severity,
+            'matched_payload': ev.matched_payload,
+            'uri': ev_req['uri'],
+            'query_params': ev_req['query_params'],
+            'full_path': ev_req['full_path'],
+            'http_method': ev_req['http_method'],
+            'status_code': ev_req['status_code'],
+            'user_agent': ev_req['user_agent'],
+            'node': ev_req['node'],
+            'request_obj': ev_req,
+        })
+        # Si el log original ya fue purgado o no estaba en los últimos 150, incluir la evidencia del evento en la secuencia HTTP
+        ev_key = ('log', matched_log.id) if matched_log else ('ev', ev.id)
+        if ev_key not in seen_req_keys:
+            seen_req_keys.add(ev_key)
+            all_requests.append(ev_req)
+
+    feedback_snapshots = []
+    for fb in feedback_objs:
+        fb_ts = timezone.localtime(fb.created_at).strftime('%Y-%m-%d %H:%M:%S')
+        fb_hdrs = fb.request_headers_snapshot if isinstance(fb.request_headers_snapshot, dict) else {}
+        fb_fallback = {
+            'http_method': fb.http_method or 'GET',
+            'uri': fb.uri_path or '/',
+            'query_params': fb.query_params or '',
+            'status_code': fb.status_code or 0,
+            'bytes_sent': fb.bytes_sent or 0,
+            'latency_ms': fb.latency_ms or 0.0,
+            'user_agent': fb.user_agent or '',
+            'referer': fb.referer or '',
+            'country_code': fb.country_id or '',
+            'country_name': fb.country.name if fb.country else '',
+            'headers': fb_hdrs,
+            'node': fb.proxy.name if fb.proxy else 'Direct',
+        }
+        fb_req = _build_request_dict(
+            log_obj=None,
+            fallback_details=fb_fallback,
+            client_ip=ip_str,
+            node_name=fb.proxy.name if fb.proxy else 'Direct',
+            created_at_str=fb_ts,
+        )
+        fb_req['source'] = 'ML_SNAPSHOT'
+        fb_req['is_threat_row'] = (fb.decision_label == 'TRUE_POSITIVE')
+        feedback_snapshots.append({
+            'id': fb.id,
+            'timestamp': fb_ts,
+            'decision_label': fb.decision_label,
+            'decision_source': fb.get_decision_source_display(),
+            'reviewer': fb.reviewer_label or (fb.reviewer_user.username if fb.reviewer_user else 'Sistema'),
+            'operator_note': fb.operator_note or '',
+            'rule_code': fb.rule_dim.code if fb.rule_dim else 'MANUAL',
+            'http_method': fb.http_method or 'GET',
+            'uri_path': fb.uri_path or '/',
+            'query_params': fb.query_params or '',
+            'status_code': fb.status_code,
+            'matched_payload': fb.matched_payload or '',
+            'recent_uris_sample': fb.recent_uris_sample if isinstance(fb.recent_uris_sample, list) else [],
+            'request_obj': fb_req,
+        })
+        if total_traffic_logs_live == 0 and not events_list:
+            all_requests.append(fb_req)
+
+    # Ordenar secuencia HTTP por timestamp descendente
+    all_requests.sort(key=lambda r: r.get('timestamp') or '', reverse=True)
+
+    # Petición principal (preferir la del evento detonante más reciente; si no hay eventos, el snapshot o log más reciente)
+    trigger_ev = events_objs[0] if events_objs else None
+    if not trigger_ev and candidates_objs and candidates_objs[0].trigger_event:
+        trigger_ev = candidates_objs[0].trigger_event
+
+    if events_list:
+        primary_request = events_list[0]['request_obj']
+    elif all_requests:
+        primary_request = all_requests[0]
+    elif feedback_snapshots:
+        primary_request = feedback_snapshots[0]['request_obj']
+    else:
+        geo_fb = resolve_geoip(ip_str, allow_network=False)
+        primary_request = _build_request_dict(
+            log_obj=None,
+            fallback_details={
+                'country_code': geo_fb.get('country_code', ''),
+                'country_name': geo_fb.get('country_name', ''),
+                'city': geo_fb.get('city', ''),
+            },
+            client_ip=ip_str,
+            created_at_str=timezone.localtime(ban.banned_at).strftime('%Y-%m-%d %H:%M:%S'),
+        )
+
+    trigger_summary = {
+        'rule_code': trigger_ev.rule.code if (trigger_ev and trigger_ev.rule) else 'BLOQUEO',
+        'rule_name': trigger_ev.rule.name if (trigger_ev and trigger_ev.rule) else 'Bloqueo Activo de Seguridad',
+        'rule_description': trigger_ev.rule.description if (trigger_ev and trigger_ev.rule) else ban.reason,
+        'severity': trigger_ev.severity if trigger_ev else 'CRITICAL',
+        'matched_payload': trigger_ev.matched_payload if trigger_ev else ban.reason,
+        'timestamp': timezone.localtime(trigger_ev.created_at).strftime('%Y-%m-%d %H:%M:%S') if trigger_ev else timezone.localtime(ban.banned_at).strftime('%Y-%m-%d %H:%M:%S'),
+    }
+
+    # Analítica resumida sobre todo lo capturado para esta IP
+    method_counts = {}
+    status_counts = {}
+    rule_counts = {}
+    unique_uris = set()
+    user_agents = []
+    seen_uas = set()
+    nodes_seen = set()
+
+    for r in all_requests:
+        m_val = r.get('http_method') or 'GET'
+        method_counts[m_val] = method_counts.get(m_val, 0) + 1
+        sc_val = str(r.get('status_code') or '-')
+        status_counts[sc_val] = status_counts.get(sc_val, 0) + 1
+        if r.get('full_path'):
+            unique_uris.add(r['full_path'])
+        ua_val = (r.get('user_agent') or '').strip()
+        if ua_val and ua_val != '(Sin User-Agent)' and ua_val not in seen_uas:
+            seen_uas.add(ua_val)
+            user_agents.append(ua_val)
+        if r.get('node'):
+            nodes_seen.add(r['node'])
+
+    for ev in events_list:
+        rc = ev['rule_code']
+        rule_counts[rc] = rule_counts.get(rc, 0) + 1
+
+    # Resolver GeoIP final limpio
+    geo_resolved = resolve_geoip(ip_str, allow_network=False)
+    country_code = (
+        (reputation.country_code if (reputation and reputation.country_code) else '')
+        or primary_request.get('country_code')
+        or geo_resolved.get('country_code', '')
+    )
+    country_name = primary_request.get('country_name') or geo_resolved.get('country_name') or country_code or 'Desconocido'
+    city_name = primary_request.get('city') or geo_resolved.get('city') or '-'
+
+    sync_list = []
+    for sr in ban.sync_records.all():
+        sync_list.append({
+            'node_name': sr.node.name,
+            'node_ip': sr.node.ip_address,
+            'is_synced': sr.is_synced,
+            'synced_at': timezone.localtime(sr.synced_at).strftime('%Y-%m-%d %H:%M:%S') if sr.synced_at else '-',
+            'blocked_hits': int(sr.blocked_hits or 0),
+            'last_blocked_at': timezone.localtime(sr.last_blocked_at).strftime('%Y-%m-%d %H:%M:%S') if sr.last_blocked_at else '-',
+        })
+
+    audit_list = []
+    for a in audit_objs:
+        audit_list.append({
+            'id': a.id,
+            'timestamp': timezone.localtime(a.created_at).strftime('%Y-%m-%d %H:%M:%S'),
+            'user': a.user.username if a.user else 'Sistema',
+            'action': a.action,
+            'target': a.target,
+            'details': a.details if isinstance(a.details, dict) else {},
+            'ip_address': a.ip_address or '-',
+        })
+
+    return JsonResponse({
+        'status': 'ok',
+        'ban': {
+            'id': ban.id,
+            'client_ip': ip_str,
+            'reason': ban.reason,
+            'approved_by': ban.approved_by.username if ban.approved_by else 'Sistema',
+            'banned_at': timezone.localtime(ban.banned_at).strftime('%Y-%m-%d %H:%M:%S'),
+            'expires_at': timezone.localtime(ban.expires_at).strftime('%Y-%m-%d %H:%M:%S') if ban.expires_at else 'PERMANENTE',
+            'is_permanent': ban.expires_at is None,
+            'is_active': ban.is_active,
+            'blocked_attempts': int(ban.blocked_attempts or 0),
+            'last_blocked_attempt_at': timezone.localtime(ban.last_blocked_attempt_at).strftime('%Y-%m-%d %H:%M:%S') if ban.last_blocked_attempt_at else '-',
+            'is_cloudflare': is_cloudflare_ip(ip_str),
+            'is_local_ip': is_private_local_ip(ip_str),
+            'country_code': country_code,
+            'country_name': country_name,
+            'city': city_name,
+            'risk_score': reputation.current_risk_score if reputation else 100,
+            'total_violations': reputation.total_violations if reputation else total_security_events,
+            'reputation_status': reputation.status if reputation else 'BANNED',
+            'first_seen_at': timezone.localtime(reputation.first_seen_at).strftime('%Y-%m-%d %H:%M:%S') if (reputation and reputation.first_seen_at) else '-',
+            'last_seen_at': timezone.localtime(reputation.last_seen_at).strftime('%Y-%m-%d %H:%M:%S') if (reputation and reputation.last_seen_at) else '-',
+            'sync_records': sync_list,
+        },
+        'trigger': trigger_summary,
+        'primary_request': primary_request,
+        'stats': {
+            'total_traffic_logs_live': total_traffic_logs_live,
+            'shown_requests_count': len(all_requests),
+            'total_security_events': total_security_events,
+            'unique_uris_count': len(unique_uris),
+            'historical_days_count': len(historical_days),
+            'historical_total_requests': hist_total_reqs,
+            'historical_error_requests': hist_total_errs,
+            'historical_security_events': hist_total_events,
+            'methods_breakdown': sorted(method_counts.items(), key=lambda x: -x[1])[:8],
+            'status_breakdown': sorted(status_counts.items(), key=lambda x: -x[1])[:8],
+            'rules_breakdown': sorted(rule_counts.items(), key=lambda x: -x[1])[:10],
+            'user_agents_seen': user_agents[:8],
+            'nodes_seen': sorted(nodes_seen),
+            'was_purged_from_raw': bool(total_traffic_logs_live == 0 and (total_security_events > 0 or len(historical_days) > 0 or len(feedback_snapshots) > 0)),
+        },
+        'security_events': events_list,
+        'recent_requests': all_requests,
+        'feedback_snapshots': feedback_snapshots,
+        'historical_days': historical_days,
+        'audit_records': audit_list,
     })
 
 @mithril_permission_required('can_revoke_bans')

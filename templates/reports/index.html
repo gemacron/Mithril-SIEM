@@ -37,6 +37,52 @@
   </div>
 </div>
 
+<!-- Resumen Forense cuando se investiga una IP específica -->
+{% if ip_forensic_summary %}
+<div class="panel" style="margin-bottom: 1.5rem; border-color: rgba(255, 51, 102, 0.45); background: rgba(255, 51, 102, 0.04);">
+  <div class="panel-header">
+    <div class="panel-title">
+      <span>🔬</span> EXPEDIENTE FORENSE FILTRADO PARA IP: <code style="color: var(--neon-cyan); font-size: 1rem;">{{ ip_forensic_summary.ip }}</code>
+      {% if ip_forensic_summary.ban and ip_forensic_summary.ban.is_active %}
+        <span class="badge critical">🛑 BLOQUEADA ACTIVA ({{ ip_forensic_summary.ban.blocked_attempts }} repelidos FW)</span>
+      {% elif ip_forensic_summary.reputation %}
+        <span class="badge high">{{ ip_forensic_summary.reputation.status }} · Riesgo {{ ip_forensic_summary.reputation.current_risk_score }}/100</span>
+      {% endif %}
+    </div>
+    <a href="{% url 'reports:index' %}" class="btn btn-dim" style="padding: 0.25rem 0.6rem; font-size: 0.74rem;">✕ Quitar Filtro de IP</a>
+  </div>
+  <div class="panel-body" style="display: flex; flex-direction: column; gap: 0.75rem; font-size: 0.8rem;">
+    {% if ip_forensic_summary.ban %}
+    <div style="color: var(--text-muted);">
+      <strong style="color: var(--text-main);">Motivo del Bloqueo:</strong> {{ ip_forensic_summary.ban.reason }}
+      <span style="margin-left: 0.6rem; color: var(--text-dim);">| Aprobado por: <strong style="color: var(--neon-cyan);">{{ ip_forensic_summary.ban.approved_by.username|default:"Sistema" }}</strong> ({{ ip_forensic_summary.ban.banned_at|date:"Y-m-d H:i:s" }})</span>
+    </div>
+    {% endif %}
+    <div style="display: flex; gap: 0.75rem; flex-wrap: wrap; font-family: var(--font-mono); font-size: 0.74rem;">
+      <span class="badge low">🌐 TrafficLog vivo: {{ total_traffic_count }}</span>
+      <span class="badge critical">🚨 Incidentes Seguridad: {{ recent_events|length }}</span>
+      <span class="badge safe">🛡️ Acciones Auditoría: {{ audit_records|length }}</span>
+      <span class="badge medium">📊 Histórico Data Warehouse: {{ ip_forensic_summary.historical_total_reqs }} reqs en {{ ip_forensic_summary.historical_days|length }} día(s)</span>
+      <span class="badge cyan">🧠 Snapshots IA preservados: {{ ip_forensic_summary.feedbacks|length }}</span>
+    </div>
+    {% if ip_forensic_summary.feedbacks %}
+    <div style="background: rgba(6, 10, 20, 0.75); border: 1px solid var(--border-dim); border-radius: 6px; padding: 0.6rem 0.8rem;">
+      <div style="font-size: 0.72rem; font-weight: 700; color: var(--neon-emerald); margin-bottom: 0.35rem;">🧠 Evidencia Preservada en Snapshots (sobrevive a la purga nocturna):</div>
+      {% for fb in ip_forensic_summary.feedbacks|slice:":5" %}
+      <div style="font-size: 0.74rem; color: var(--text-muted); margin-bottom: 0.25rem;">
+        <span class="badge {% if fb.decision_label == 'TRUE_POSITIVE' %}critical{% else %}medium{% endif %}" style="font-size: 0.64rem;">{{ fb.decision_label }}</span>
+        <strong style="color: var(--neon-cyan);">{{ fb.http_method }}</strong>
+        <code>{{ fb.uri_path }}{% if fb.query_params %}?{{ fb.query_params }}{% endif %}</code>
+        <span style="color: var(--text-dim);">[HTTP {{ fb.status_code }}]</span>
+        {% if fb.matched_payload %}<code style="color: #fde68a; margin-left: 0.35rem;">⚡ {{ fb.matched_payload|truncatechars:100 }}</code>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
+
 <!-- Explorador Forense de Tráfico HTTP Almacenado en PostgreSQL -->
 <div class="panel" style="margin-bottom: 1.5rem;">
   <div class="panel-header">
@@ -137,9 +183,9 @@
 <div class="panel">
   <div class="panel-header">
     <div class="panel-title">
-      <span>🛡️</span> HISTORIAL DE ACCIONES DE OPERADORES (AUDIT TRAIL)
+      <span>🛡️</span> HISTORIAL DE ACCIONES DE OPERADORES (AUDIT TRAIL){% if search_ip %} — IP: <code style="color: var(--neon-cyan);">{{ search_ip }}</code>{% endif %}
     </div>
-    <span class="badge low">{{ audit_records.count }} REGISTROS RECIENTES</span>
+    <span class="badge low">{{ audit_records|length }} REGISTROS{% if search_ip %} FILTRADOS{% else %} RECIENTES{% endif %}</span>
   </div>
 
   <div class="panel-body" style="padding: 0;">
@@ -181,7 +227,7 @@
 <div class="panel" style="margin-top: 1.5rem;">
   <div class="panel-header">
     <div class="panel-title">
-      <span>🚨</span> ÚLTIMOS INCIDENTES DETECTADOS POR HEURÍSTICA
+      <span>🚨</span> {% if search_ip %}INCIDENTES DETECTADOS PARA <code style="color: var(--neon-cyan);">{{ search_ip }}</code>{% else %}ÚLTIMOS INCIDENTES DETECTADOS POR HEURÍSTICA{% endif %}
     </div>
     <span class="badge critical">{{ recent_events|length }} INCIDENTES</span>
   </div>
@@ -200,7 +246,7 @@
       </thead>
       <tbody>
         {% for ev in recent_events %}
-        <tr>
+        <tr {% if ev.req_log_id %}onclick="openLogInspectModal({{ ev.req_log_id }})" style="cursor: pointer;" title="Haz clic para ver la captura técnica completa de esta petición"{% endif %}>
           <td><span class="badge critical">{{ ev.severity }}</span></td>
           <td style="color: var(--text-dim);">{{ ev.created_at|date:"Y-m-d H:i:s" }}</td>
           <td>
@@ -222,6 +268,11 @@
             <code style="background: rgba(0,0,0,0.4); padding: 0.2rem 0.4rem; border-radius: 4px; color: var(--neon-crimson); font-size: 0.75rem; word-break: break-all; white-space: pre-wrap; display: inline-block;">
               {{ ev.matched_payload }}
             </code>
+            {% if ev.req_uri %}
+            <div style="margin-top: 0.25rem; font-size: 0.71rem; color: var(--text-muted); font-family: var(--font-mono);">
+              <strong style="color: var(--neon-cyan);">{{ ev.req_method|default:"GET" }}</strong> {{ ev.req_uri }}{% if ev.req_status %} <span style="color: var(--text-dim);">[HTTP {{ ev.req_status }}]</span>{% endif %}
+            </div>
+            {% endif %}
           </td>
           <td><code>{{ ev.node.name|default:"Direct" }}</code></td>
         </tr>

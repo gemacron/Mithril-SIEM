@@ -1,4 +1,5 @@
 import csv
+import ipaddress
 import json
 from datetime import date, timedelta
 from django.shortcuts import render, redirect
@@ -494,9 +495,20 @@ def reports_index_view(request):
     search_status = request.GET.get('status', '').strip()
     hide_local = request.GET.get('hide_local', '0') == '1'
 
+    is_exact_ip = False
+    if search_ip:
+        try:
+            ipaddress.ip_address(search_ip)
+            is_exact_ip = True
+        except ValueError:
+            is_exact_ip = False
+
     traffic_qs = TrafficLog.objects.select_related('node').all()
     if search_ip:
-        traffic_qs = traffic_qs.filter(client_ip__icontains=search_ip)
+        if is_exact_ip:
+            traffic_qs = traffic_qs.filter(client_ip=search_ip)
+        else:
+            traffic_qs = traffic_qs.filter(client_ip__icontains=search_ip)
     elif hide_local:
         traffic_qs = (
             traffic_qs.exclude(client_ip__startswith='192.168.')
@@ -524,7 +536,8 @@ def reports_index_view(request):
         return False
 
     total_traffic_count = traffic_qs.count()
-    recent_traffic = list(traffic_qs[:100])
+    traffic_limit = 250 if search_ip else 100
+    recent_traffic = list(traffic_qs[:traffic_limit])
     for log in recent_traffic:
         meta = extract_log_ip_meta(log.client_ip, log.raw_headers)
         if not meta['is_cloudflare'] and meta['real_client_ip'] and log.client_ip != meta['real_client_ip']:
@@ -548,13 +561,48 @@ def reports_index_view(request):
             log.country_code = geo['country_code']
             log.country_name = geo['country_name']
         log.is_direct_public_ip = meta.get('is_direct_public_ip', (not log.is_cloudflare and not log.is_local_ip and not log.is_own_public_ip))
-    audit_records = AuditTrail.objects.select_related('user')[:50]
-    recent_events = list(SecurityEvent.objects.select_related('rule', 'node')[:50])
+
+    # Filtrar también Auditoría e Incidentes de Seguridad cuando se investiga una IP específica
+    audit_qs = AuditTrail.objects.select_related('user')
+    events_qs = SecurityEvent.objects.select_related('rule', 'node')
+    ip_forensic_summary = None
+
+    if search_ip:
+        audit_qs = audit_qs.filter(target__icontains=search_ip)
+        if is_exact_ip:
+            events_qs = events_qs.filter(client_ip=search_ip)
+        else:
+            events_qs = events_qs.filter(client_ip__icontains=search_ip)
+
+        from apps.mitigation.models import ActiveBan, IpReputation
+        ban_obj = ActiveBan.objects.filter(client_ip=search_ip).select_related('approved_by').first() if is_exact_ip else None
+        rep_obj = IpReputation.objects.filter(client_ip=search_ip).first() if is_exact_ip else None
+        hist_qs = DailyTopAttackerFact.objects.filter(client_ip=search_ip) if is_exact_ip else DailyTopAttackerFact.objects.filter(client_ip__icontains=search_ip)
+        hist_rows = list(hist_qs.select_related('country').order_by('-calendar_day_id')[:30])
+        fb_qs = SecurityDecisionFeedback.objects.filter(client_ip=search_ip) if is_exact_ip else SecurityDecisionFeedback.objects.filter(client_ip__icontains=search_ip)
+        fb_rows = list(fb_qs.select_related('rule_dim', 'proxy').order_by('-created_at')[:20])
+        ip_forensic_summary = {
+            'ip': search_ip,
+            'ban': ban_obj,
+            'reputation': rep_obj,
+            'historical_days': hist_rows,
+            'historical_total_reqs': sum(int(h.total_requests or 0) for h in hist_rows),
+            'historical_total_events': sum(int(h.security_events_count or 0) for h in hist_rows),
+            'feedbacks': fb_rows,
+        }
+
+    audit_records = list(audit_qs[:100 if search_ip else 50])
+    recent_events = list(events_qs[:150 if search_ip else 50])
     for ev in recent_events:
-        meta = extract_log_ip_meta(ev.client_ip, ev.details if isinstance(ev.details, dict) else {})
+        ev_d = ev.details if isinstance(ev.details, dict) else {}
+        meta = extract_log_ip_meta(ev.client_ip, ev_d)
         ev.is_cloudflare = meta['is_cloudflare']
         ev.cloudflare_ip = meta['cloudflare_ip']
         ev.real_client_ip = meta['real_client_ip']
+        ev.req_method = ev_d.get('http_method', '')
+        ev.req_uri = ev_d.get('uri', '')
+        ev.req_status = ev_d.get('status_code', '')
+        ev.req_log_id = ev_d.get('log_id')
 
     consolidated_days_count = DailyRollupBatch.objects.filter(status__in=('COMPLETED', 'PURGED')).count()
 
@@ -564,6 +612,7 @@ def reports_index_view(request):
         'recent_traffic': recent_traffic,
         'total_traffic_count': total_traffic_count,
         'consolidated_days_count': consolidated_days_count,
+        'ip_forensic_summary': ip_forensic_summary,
         'search_ip': search_ip,
         'search_uri': search_uri,
         'search_status': search_status,

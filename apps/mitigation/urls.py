@@ -9,6 +9,7 @@ urlpatterns = [
     path('candidates/<int:candidate_id>/approve/', views.approve_candidate_view, name='approve_candidate'),
     path('candidates/<int:candidate_id>/dismiss/', views.dismiss_candidate_view, name='dismiss_candidate'),
     path('active-bans/', views.active_bans_list_view, name='active_bans'),
+    path('active-bans/<int:ban_id>/inspect/', views.ban_inspect_api_view, name='inspect_ban'),
     path('active-bans/<int:ban_id>/revoke/', views.revoke_ban_view, name='revoke_ban'),
     path('ban-ip/', views.manual_ban_ip_view, name='manual_ban_ip'),
     path('api/sync-bans/', views.api_node_sync_bans, name='api_node_sync_bans'),
