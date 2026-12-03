@@ -64,8 +64,33 @@ _MEM_WINDOW_LOCK = threading.Lock()
 _MEM_REQ_WINDOW = {}        # client_ip -> deque[monotonic_ts]
 _MEM_AUTH_FAIL_WINDOW = {}  # client_ip -> deque[monotonic_ts]
 _MEM_404_WINDOW = {}        # client_ip -> deque[(monotonic_ts, uri_path)]
+_MEM_EXT_PROBE_WINDOW = {}  # client_ip -> deque[(monotonic_ts, pure_path_ext)]
 _MEM_NODE_RPS_WINDOW = {}   # node_id_str -> deque[monotonic_ts]
 _REP_MEM_CACHE = {}         # client_ip -> (status_str, monotonic_ts)
+
+_BROWSER_UA_RX = re.compile(
+    r'Mozilla/5\.0\s*\([^)]+\).*(?:AppleWebKit/|Gecko/|Firefox/|Edg/|Chrome/|Safari/)',
+    re.IGNORECASE,
+)
+_AUTOMATION_UA_RX = re.compile(
+    r'(?:sqlmap|nikto|nmap|gobuster|ffuf|nuclei|dirb|dirbuster|wpscan|hydra|zgrab|masscan|'
+    r'acunetix|nessus|burp|curl/|wget/|python-requests|python-urllib|go-http-client|httpx|'
+    r'aiohttp|scrapy|libwww-perl|java/|okhttp|headlesschrome|phantomjs)',
+    re.IGNORECASE,
+)
+_HIGH_CONFIDENCE_WEBSHELL_RX = re.compile(
+    r'(?i)(?:^|/)(?:shell|webshell|c99|r57|wso|b374k|alfa|alfa-rex|cmd|backdoor|eval-stdin|'
+    r'phpunit|xmlrpc|wp-login|wp-config|adminer|phpinfo|pma|filemanager|upload_shell)\.(?:php\d?|phtml|aspx?|jsp|jspx|cgi|pl|sh)$'
+)
+
+
+def _is_standard_browser_ua(user_agent: str) -> bool:
+    ua = str(user_agent or '').strip()
+    if not ua:
+        return False
+    if _AUTOMATION_UA_RX.search(ua):
+        return False
+    return bool(_BROWSER_UA_RX.search(ua))
 
 def record_node_traffic(node_id, count=1):
     """Registra peticiones recibidas por nodo en ventana móvil de 10s en RAM (cero SELECT COUNT(*) en BD)."""
@@ -1738,27 +1763,52 @@ def process_incoming_log(data, node=None, defer_node_update=False):
                     risk_to_add += max(rule.risk_points, 80)
 
         # D0. Detección universal de sondeo de extensiones peligrosas / webshells (.php, .aspx, .jsp, .cgi, .zip...)
-        # Dispara al primer intento si la ruta TERMINA en una extensión peligrosa y devuelve 403/404/405 o llega sin User-Agent.
+        # - IPs públicas, peticiones sin User-Agent, herramientas/scanners o nombres de webshell/exploit conocidos: disparan al 1er intento.
+        # - IPs privadas LAN (RFC1918) con navegador humano real y HTTP 403/404/405 aislado (ej. enlace/marcador viejo roto):
+        #   exigen >= 4 rutas distintas con extensión peligrosa en 60s para evitar falsos positivos internos sin cegar escaneos en LAN.
         elif rule.code == 'R-DANGEROUS-EXT-PROBE' and compiled_rx:
             pure_path_ext = str(log.uri or '').split('?', 1)[0].strip()
             if pure_path_ext.startswith('[') and ']' in pure_path_ext:
                 pure_path_ext = pure_path_ext.split(']', 1)[1].strip()
             has_empty_ua = not bool((log.user_agent or '').strip())
-            if (log.status_code in (403, 404, 405) or has_empty_ua) and compiled_rx.search(pure_path_ext):
-                matched_any_rule = True
-                if not _is_in_event_cooldown(target_client_ip, rule.code, cooldown_sec=2.0):
-                    ext_match = compiled_rx.search(pure_path_ext).group(0)
-                    reason_tag = "sin User-Agent" if has_empty_ua else f"HTTP {log.status_code}"
-                    event = SecurityEvent.objects.create(
-                        node=node,
-                        rule=rule,
-                        client_ip=target_client_ip,
-                        severity='CRITICAL',
-                        matched_payload=f"Extensión peligrosa ({ext_match}, {reason_tag}): {pure_path_ext}",
-                        details={**base_req_details, 'uri': log.uri, 'query': log.query_params, 'agent': log.user_agent}
+            ext_rx_match = compiled_rx.search(pure_path_ext)
+            if (log.status_code in (403, 404, 405) or has_empty_ua) and ext_rx_match:
+                is_lan_client = is_private_local_ip(target_client_ip)
+                is_browser_ua = _is_standard_browser_ua(log.user_agent)
+                is_high_conf_webshell = bool(_HIGH_CONFIDENCE_WEBSHELL_RX.search(pure_path_ext))
+
+                should_fire_ext_probe = True
+                lan_probe_count = 1
+                if is_lan_client and not has_empty_ua and is_browser_ua and not is_high_conf_webshell:
+                    lan_window = max(60, int(rule.threshold_seconds or 60))
+                    lan_probe_count = _record_and_count_window(
+                        _MEM_EXT_PROBE_WINDOW,
+                        target_client_ip,
+                        time.monotonic(),
+                        lan_window,
+                        value=pure_path_ext.lower(),
                     )
-                    triggered_events.append(event)
-                    risk_to_add += max(rule.risk_points, 85)
+                    should_fire_ext_probe = (lan_probe_count >= 4)
+
+                if should_fire_ext_probe:
+                    matched_any_rule = True
+                    if not _is_in_event_cooldown(target_client_ip, rule.code, cooldown_sec=2.0):
+                        ext_match = ext_rx_match.group(0)
+                        reason_tag = "sin User-Agent" if has_empty_ua else f"HTTP {log.status_code}"
+                        if is_lan_client and is_browser_ua and not is_high_conf_webshell:
+                            payload_msg = f"Sondeo LAN de extensiones peligrosas ({lan_probe_count} rutas distintas, último {ext_match} {reason_tag}): {pure_path_ext}"
+                        else:
+                            payload_msg = f"Extensión peligrosa ({ext_match}, {reason_tag}): {pure_path_ext}"
+                        event = SecurityEvent.objects.create(
+                            node=node,
+                            rule=rule,
+                            client_ip=target_client_ip,
+                            severity='CRITICAL',
+                            matched_payload=payload_msg,
+                            details={**base_req_details, 'uri': log.uri, 'query': log.query_params, 'agent': log.user_agent}
+                        )
+                        triggered_events.append(event)
+                        risk_to_add += max(rule.risk_points, 85)
 
         # D. Reglas basadas en Expresión Regular (evaluadas sobre el campo HTTP correcto para evitar falsos positivos en Base64/Body)
         elif compiled_rx:
