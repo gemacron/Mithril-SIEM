@@ -307,12 +307,13 @@
         <div id="banF_pane_history" class="banf-tab-pane" style="display: none; max-height: 260px; overflow-y: auto; padding: 0.75rem;">
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem;">
             <div>
-              <div style="font-size: 0.72rem; font-weight: 700; color: var(--neon-cyan); margin-bottom: 0.4rem;">📅 ACTIVIDAD HISTÓRICA CONSOLIDADA POR DÍA (DATA WAREHOUSE)</div>
+              <div style="font-size: 0.72rem; font-weight: 700; color: var(--neon-cyan); margin-bottom: 0.4rem;">📅 ACTIVIDAD HISTÓRICA CONSOLIDADA POR DÍA (TOTAL NORMAL vs ERRORES vs ATAQUES)</div>
               <table class="terminal-table">
                 <thead>
                   <tr>
                     <th>Fecha</th>
-                    <th>Peticiones</th>
+                    <th>Total</th>
+                    <th>Normales</th>
                     <th>Errores</th>
                     <th>Incidentes</th>
                     <th>Riesgo Máx</th>
@@ -592,8 +593,9 @@
         document.getElementById('banF_statRulesChip').textContent = rulesTxt;
 
         const totalReqsDisplay = (s.total_traffic_logs_live || 0) + (s.historical_total_requests || 0);
+        const histNorm = Math.max(0, (s.historical_total_requests || 0) - (s.historical_error_requests || 0));
         document.getElementById('banF_statReqs').textContent = totalReqsDisplay;
-        document.getElementById('banF_statReqsSub').textContent = `Vivas hoy: ${s.total_traffic_logs_live || 0} · Históricas DW: ${s.historical_total_requests || 0}`;
+        document.getElementById('banF_statReqsSub').textContent = `TrafficLog: ${s.total_traffic_logs_live || 0} · DW: ${s.historical_total_requests || 0} (${histNorm} OK / ${s.historical_error_requests || 0} err 4xx-5xx)`;
 
         document.getElementById('banF_statUris').textContent = s.unique_uris_count || 0;
         document.getElementById('banF_statMethods').textContent = (s.methods_breakdown || []).map(([m, c]) => `${m}: ${c}`).join(' · ') || '-';
@@ -629,17 +631,21 @@
         const hdBody = document.getElementById('banF_histDaysBody');
         const hdays = data.historical_days || [];
         if (hdays.length === 0) {
-          hdBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color: var(--text-dim); padding: 1rem;">Aún sin días consolidados en Data Warehouse para esta IP.</td></tr>';
+          hdBody.innerHTML = '<tr><td colspan="6" style="text-align:center; color: var(--text-dim); padding: 1rem;">Aún sin días consolidados en Data Warehouse para esta IP.</td></tr>';
         } else {
-          hdBody.innerHTML = hdays.map(h => `
+          hdBody.innerHTML = hdays.map(h => {
+            const normalReqs = Math.max(0, (h.total_requests || 0) - (h.error_requests || 0));
+            return `
             <tr>
               <td style="font-family: var(--font-mono); color: var(--neon-cyan);">${_banEscHtml(h.date)}</td>
-              <td>${h.total_requests}</td>
+              <td style="font-weight: 700;">${h.total_requests}</td>
+              <td style="color: var(--neon-emerald);">${normalReqs}</td>
               <td style="color: var(--neon-amber);">${h.error_requests}</td>
               <td style="color: var(--neon-crimson); font-weight: 700;">${h.security_events_count}</td>
               <td><span class="badge ${h.max_risk_score >= 80 ? 'critical' : 'high'}">${h.max_risk_score}/100</span></td>
             </tr>
-          `).join('');
+          `;
+          }).join('');
         }
 
         // Snapshots preservados (SecurityDecisionFeedback)

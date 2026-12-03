@@ -579,14 +579,20 @@ def reports_index_view(request):
         rep_obj = IpReputation.objects.filter(client_ip=search_ip).first() if is_exact_ip else None
         hist_qs = DailyTopAttackerFact.objects.filter(client_ip=search_ip) if is_exact_ip else DailyTopAttackerFact.objects.filter(client_ip__icontains=search_ip)
         hist_rows = list(hist_qs.select_related('country').order_by('-calendar_day_id')[:30])
+        for h in hist_rows:
+            h.normal_requests = max(0, int(h.total_requests or 0) - int(h.error_requests or 0))
         fb_qs = SecurityDecisionFeedback.objects.filter(client_ip=search_ip) if is_exact_ip else SecurityDecisionFeedback.objects.filter(client_ip__icontains=search_ip)
         fb_rows = list(fb_qs.select_related('rule_dim', 'proxy').order_by('-created_at')[:20])
+        hist_total_reqs = sum(int(h.total_requests or 0) for h in hist_rows)
+        hist_total_errs = sum(int(h.error_requests or 0) for h in hist_rows)
         ip_forensic_summary = {
             'ip': search_ip,
             'ban': ban_obj,
             'reputation': rep_obj,
             'historical_days': hist_rows,
-            'historical_total_reqs': sum(int(h.total_requests or 0) for h in hist_rows),
+            'historical_total_reqs': hist_total_reqs,
+            'historical_total_errors': hist_total_errs,
+            'historical_normal_reqs': max(0, hist_total_reqs - hist_total_errs),
             'historical_total_events': sum(int(h.security_events_count or 0) for h in hist_rows),
             'feedbacks': fb_rows,
         }

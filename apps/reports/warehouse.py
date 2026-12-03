@@ -728,11 +728,33 @@ def consolidate_day(target_date, triggered_by='celery_beat'):
         raise
 
 
-def purge_raw_traffic_for_day(target_date, chunk_size=25000):
+def get_forensic_protected_ips():
+    """
+    Devuelve el conjunto de IPs que actualmente tienen un bloqueo activo o un candidato
+    pendiente de revisión. Sus registros crudos en TrafficLog se excluyen de la purga
+    nocturna durante la ventana forense (30 días por defecto) para poder auditar el 100%
+    de su actividad aunque el bloqueo se apruebe días después.
+    """
+    active_ban_ips = set(ActiveBan.objects.filter(is_active=True).values_list('client_ip', flat=True))
+    pending_cand_ips = set(BanCandidate.objects.filter(status='PENDING').values_list('client_ip', flat=True))
+    return sorted(active_ban_ips | pending_cand_ips)
+
+
+def purge_raw_traffic_for_day(
+    target_date,
+    chunk_size=25000,
+    protected_ips=None,
+    forensic_retention_days=None,
+    max_forensic_rows_per_ip_day=2000,
+):
     """
     Elimina en lotes chicos los registros crudos de detection_trafficlog de un día CERRADO
     (< hoy local) ÚNICAMENTE si su DailyRollupBatch ya fue confirmado COMPLETED o PURGED.
-    Jamás elimina el día en curso ni toca SecurityEvent / ActiveBan / AuditTrail.
+    - Jamás elimina el día en curso ni toca SecurityEvent / ActiveBan / AuditTrail.
+    - EXENCIÓN FORENSE: si target_date está dentro de los últimos MITHRIL_FORENSIC_RAW_RETENTION_DAYS
+      (por defecto 30 días), conserva hasta max_forensic_rows_per_ip_day (2,000) peticiones crudas
+      por IP protegida (ActiveBan activo o BanCandidate PENDING) para inspección forense completa,
+      purgando el 99.9% del tráfico normal sin inflar el disco.
     """
     today_local = timezone.localdate()
     if target_date >= today_local:
@@ -744,33 +766,114 @@ def purge_raw_traffic_for_day(target_date, chunk_size=25000):
             f"Purga bloqueada por seguridad: el día {target_date} no tiene DailyRollupBatch COMPLETED."
         )
 
+    if forensic_retention_days is None:
+        forensic_retention_days = int(getattr(settings, 'MITHRIL_FORENSIC_RAW_RETENTION_DAYS', 30))
+    forensic_retention_days = max(0, int(forensic_retention_days))
+    forensic_cutoff_date = today_local - timedelta(days=forensic_retention_days)
+
+    apply_forensic_exemption = (target_date >= forensic_cutoff_date) and forensic_retention_days > 0
+    if apply_forensic_exemption:
+        if protected_ips is None:
+            protected_ips = get_forensic_protected_ips()
+        else:
+            protected_ips = sorted(set(protected_ips))
+    else:
+        protected_ips = []
+
     day_start, day_end = get_local_day_bounds(target_date)
     total_deleted = 0
 
     if _is_postgres():
         with _unlimited_statement_timeout():
+            # 1. Purgar en lotes todo el tráfico normal (o todo si expiró la ventana forense de 30 días)
             while True:
                 with connection.cursor() as cur:
-                    cur.execute(
-                        """
-                        WITH batch_ids AS (
-                            SELECT id
-                            FROM detection_trafficlog
-                            WHERE created_at >= %s AND created_at < %s
-                            LIMIT %s
+                    if protected_ips:
+                        cur.execute(
+                            """
+                            WITH batch_ids AS (
+                                SELECT id
+                                FROM detection_trafficlog
+                                WHERE created_at >= %s
+                                  AND created_at < %s
+                                  AND NOT (client_ip = ANY(%s::inet[]))
+                                LIMIT %s
+                            )
+                            DELETE FROM detection_trafficlog
+                            WHERE id IN (SELECT id FROM batch_ids)
+                            """,
+                            [day_start, day_end, protected_ips, int(chunk_size)],
                         )
-                        DELETE FROM detection_trafficlog
-                        WHERE id IN (SELECT id FROM batch_ids)
-                        """,
-                        [day_start, day_end, int(chunk_size)],
-                    )
+                    else:
+                        cur.execute(
+                            """
+                            WITH batch_ids AS (
+                                SELECT id
+                                FROM detection_trafficlog
+                                WHERE created_at >= %s AND created_at < %s
+                                LIMIT %s
+                            )
+                            DELETE FROM detection_trafficlog
+                            WHERE id IN (SELECT id FROM batch_ids)
+                            """,
+                            [day_start, day_end, int(chunk_size)],
+                        )
                     deleted_now = cur.rowcount or 0
                 total_deleted += deleted_now
                 if deleted_now < chunk_size:
                     break
                 time.sleep(0.05)  # Ceder I/O a la ingesta en vivo de mithril-web
+
+            # 2. Tope anti-DoS por IP protegida (conservar las últimas 2,000 peticiones de ese día)
+            if protected_ips and max_forensic_rows_per_ip_day > 0:
+                cap = int(max_forensic_rows_per_ip_day)
+                for ip_str in protected_ips:
+                    with connection.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT id
+                            FROM detection_trafficlog
+                            WHERE client_ip = %s::inet
+                              AND created_at >= %s
+                              AND created_at < %s
+                            ORDER BY id DESC
+                            OFFSET %s
+                            LIMIT 1
+                            """,
+                            [ip_str, day_start, day_end, cap],
+                        )
+                        cap_row = cur.fetchone()
+                    if not cap_row:
+                        continue
+                    cutoff_id = int(cap_row[0])
+                    while True:
+                        with connection.cursor() as cur:
+                            cur.execute(
+                                """
+                                WITH old_ids AS (
+                                    SELECT id
+                                    FROM detection_trafficlog
+                                    WHERE client_ip = %s::inet
+                                      AND created_at >= %s
+                                      AND created_at < %s
+                                      AND id <= %s
+                                    LIMIT %s
+                                )
+                                DELETE FROM detection_trafficlog
+                                WHERE id IN (SELECT id FROM old_ids)
+                                """,
+                                [ip_str, day_start, day_end, cutoff_id, int(chunk_size)],
+                            )
+                            del_cap = cur.rowcount or 0
+                        total_deleted += del_cap
+                        if del_cap < chunk_size:
+                            break
+                        time.sleep(0.02)
     else:
-        deleted_now, _ = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end).delete()
+        qs = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end)
+        if protected_ips:
+            qs = qs.exclude(client_ip__in=protected_ips)
+        deleted_now, _ = qs.delete()
         total_deleted = int(deleted_now or 0)
 
     batch.status = 'PURGED'
@@ -840,14 +943,22 @@ def consolidate_and_purge_pending_days(
         retention_days = int(getattr(settings, 'MITHRIL_RAW_RETENTION_DAYS', 0))
     retention_days = max(0, int(retention_days))
     purge_before_date = today_local - timedelta(days=retention_days)
+    forensic_retention_days = max(0, int(getattr(settings, 'MITHRIL_FORENSIC_RAW_RETENTION_DAYS', 30)))
+    forensic_cutoff_date = today_local - timedelta(days=forensic_retention_days)
+    protected_ips = get_forensic_protected_ips()
 
     candidate_dates = discover_unclosed_dates(include_today=include_today_preview)
-    _emit(f"🗓️ Días detectados para revisión: {len(candidate_dates)} ({', '.join(d.isoformat() for d in candidate_dates) or 'ninguno'})")
+    _emit(
+        f"🗓️ Días detectados para revisión: {len(candidate_dates)} "
+        f"({', '.join(d.isoformat() for d in candidate_dates) or 'ninguno'}) | "
+        f"IPs con exención forense ({forensic_retention_days}d): {len(protected_ips)}"
+    )
     summary = {
         'days_consolidated': [],
         'days_purged': [],
         'total_raw_processed': 0,
         'total_raw_purged': 0,
+        'forensic_protected_ips_count': len(protected_ips),
         'errors': [],
         'vacuum_executed': False,
     }
@@ -856,16 +967,28 @@ def consolidate_and_purge_pending_days(
         for target_date in candidate_dates:
             existing_batch = DailyRollupBatch.objects.filter(calendar_day_id=target_date).first()
             day_start, day_end = get_local_day_bounds(target_date)
-            has_raw_rows = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end).exists()
+            day_raw_qs = TrafficLog.objects.filter(created_at__gte=day_start, created_at__lt=day_end)
+            has_raw_rows = day_raw_qs.exists()
 
-            # Consolidar si nunca se consolidó, si falló antes, si es vista previa de hoy, o si todavía hay datos crudos nuevos
+            # Consolidar SOLO si nunca se consolidó, falló antes, es vista previa de hoy, o estaba COMPLETED vacío.
+            # IMPORTANTE: nunca re-consolidar un día ya PURGED (donde solo quedan logs forenses preservados de IPs bloqueadas),
+            # para jamás sobrescribir los totales históricos del Data Warehouse.
             needs_rollup = (
                 target_date == today_local
                 or existing_batch is None
                 or existing_batch.status in ('PENDING', 'RUNNING', 'FAILED')
-                or (existing_batch.status == 'PURGED' and has_raw_rows)
                 or (existing_batch.status == 'COMPLETED' and has_raw_rows and existing_batch.raw_rows_processed == 0)
             )
+
+            # Verificar si existen filas realmente purgables (excluyendo IPs con exención forense vigente)
+            within_forensic_window = (target_date >= forensic_cutoff_date) and forensic_retention_days > 0
+            if has_raw_rows and target_date < purge_before_date:
+                if within_forensic_window and protected_ips:
+                    has_purgeable_rows = day_raw_qs.exclude(client_ip__in=protected_ips).exists()
+                else:
+                    has_purgeable_rows = True
+            else:
+                has_purgeable_rows = False
 
             try:
                 if needs_rollup:
@@ -878,11 +1001,22 @@ def consolidate_and_purge_pending_days(
                         f"{batch.facts_generated} hechos ({batch.duration_seconds:.2f}s)"
                     )
 
-                if purge_raw and target_date < purge_before_date and has_raw_rows:
-                    _emit(f"🧹 Purgando tráfico crudo cerrado de {target_date.isoformat()} en lotes de 25,000...")
-                    purged_cnt = purge_raw_traffic_for_day(target_date)
-                    summary['days_purged'].append(target_date.isoformat())
-                    summary['total_raw_purged'] += int(purged_cnt or 0)
+                should_run_purge = (
+                    purge_raw
+                    and target_date < purge_before_date
+                    and has_raw_rows
+                    and (has_purgeable_rows or existing_batch is None or existing_batch.status != 'PURGED')
+                )
+                if should_run_purge:
+                    _emit(f"🧹 Purgando tráfico crudo normal de {target_date.isoformat()} (conservando IPs bloqueadas/pendientes)...")
+                    purged_cnt = purge_raw_traffic_for_day(
+                        target_date,
+                        protected_ips=protected_ips,
+                        forensic_retention_days=forensic_retention_days,
+                    )
+                    if purged_cnt > 0:
+                        summary['days_purged'].append(target_date.isoformat())
+                        summary['total_raw_purged'] += int(purged_cnt or 0)
                     _emit(f"   ✅ {target_date.isoformat()}: {purged_cnt:,} registros crudos eliminados.")
             except Exception as err:
                 summary['errors'].append(f"{target_date.isoformat()}: {err}")
