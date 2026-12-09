@@ -1,5 +1,7 @@
 import html
 import json
+import math
+import re
 import signal
 import time
 import urllib.parse
@@ -14,6 +16,8 @@ from apps.detection.engine import (
     is_own_infrastructure_ip,
     extract_log_ip_meta,
     invalidate_reputation_cache,
+    resolve_geoip,
+    ISO_COUNTRY_GEO_MAP,
 )
 from apps.mitigation.models import BanCandidate, ActiveBan, IpReputation, NodeBanSync
 from apps.reports.models import AuditTrail
@@ -235,6 +239,411 @@ def _build_forensic_dossier_html(candidate):
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     if candidate.status == 'PENDING':
         lines.append("👇 Decide abajo o vuelve al resumen:")
+    return "\n".join(lines)[:3950]
+
+
+def _country_flag_emoji(code):
+    cc = str(code or '').strip().upper()
+    if cc == 'LAN':
+        return '🏠'
+    if len(cc) == 2 and cc.isascii() and cc.isalpha():
+        return ''.join(chr(0x1F1E6 + ord(ch) - ord('A')) for ch in cc)
+    return '🌐'
+
+
+def _extract_ban_actor(ban):
+    if ban.approved_by_id and ban.approved_by:
+        return ban.approved_by.username
+    m = re.search(r'\[Aprobado vía Telegram por ([^\]]+)\]', str(ban.reason or ''))
+    if m:
+        return m.group(1).strip()
+    return 'Sistema'
+
+
+def _clean_ban_reason(ban, latest_ev=None):
+    if latest_ev and latest_ev.rule:
+        r_name = str(latest_ev.rule.name or latest_ev.rule.code).strip()
+        if len(r_name) > 64:
+            r_name = r_name[:61].rstrip() + '…'
+        return f"[{latest_ev.rule.code}] {r_name}"
+
+    raw = str(ban.reason or '').strip()
+    raw = re.sub(r'\s*\[Aprobado vía Telegram por [^\]]+\]', '', raw)
+    raw = re.sub(r'\s*\(Vía Cloudflare Edge:[^)]+\)', '', raw)
+    m_regla = re.search(r'Regla:\s*(.+)$', raw)
+    if m_regla:
+        raw = m_regla.group(1).strip().rstrip('.')
+    if not raw:
+        raw = 'Bloqueo de seguridad'
+    if len(raw) > 68:
+        raw = raw[:65].rstrip() + '…'
+    return raw
+
+
+def _fetch_all_active_bans_enriched():
+    """
+    Expira bloqueos vencidos y carga TODOS los ActiveBan activos enriquecidos en lote
+    (país/bandera, motivo limpio, sincronización en proxies, intentos repelidos y último evento).
+    """
+    now_ts = timezone.now()
+    ActiveBan.objects.filter(is_active=True, expires_at__isnull=False, expires_at__lte=now_ts).update(is_active=False)
+
+    bans = list(
+        ActiveBan.objects.filter(is_active=True)
+        .select_related('approved_by')
+        .prefetch_related('sync_records', 'sync_records__node')
+        .order_by('-banned_at')
+    )
+    if not bans:
+        return [], {
+            'total': 0,
+            'perm': 0,
+            'temp': 0,
+            'total_repelled': 0,
+            'fully_synced': 0,
+        }
+
+    ip_list = [b.client_ip for b in bans]
+    rep_map = {
+        r.client_ip: r
+        for r in IpReputation.objects.filter(client_ip__in=ip_list)
+    }
+    latest_ev_map = {}
+    for ev in (
+        SecurityEvent.objects.filter(client_ip__in=ip_list)
+        .select_related('rule', 'node')
+        .order_by('-created_at')[:500]
+    ):
+        if ev.client_ip not in latest_ev_map:
+            latest_ev_map[ev.client_ip] = ev
+
+    items = []
+    perm_cnt = 0
+    temp_cnt = 0
+    total_repelled = 0
+    fully_synced = 0
+
+    for idx, b in enumerate(bans, start=1):
+        ip_str = str(b.client_ip)
+        rep = rep_map.get(ip_str)
+        ev = latest_ev_map.get(ip_str)
+        ev_d = ev.details if (ev and isinstance(ev.details, dict)) else {}
+
+        cc = (
+            (rep.country_code if (rep and rep.country_code) else '')
+            or str(ev_d.get('country_code') or ev_d.get('cf_country') or '')
+        ).strip().upper()
+        cname = str(ev_d.get('country_name') or '').strip()
+        if not cc or not cname:
+            geo = resolve_geoip(ip_str, cf_country=cc, allow_network=False)
+            cc = cc or str(geo.get('country_code') or '').upper()
+            cname = cname or str(geo.get('country_name') or '')
+        if not cname and cc in ISO_COUNTRY_GEO_MAP:
+            cname = ISO_COUNTRY_GEO_MAP[cc][1]
+        if cc == 'LAN':
+            cname = 'LAN Interna'
+        country_label = cname or cc or 'Desconocido'
+        flag = _country_flag_emoji(cc)
+
+        is_perm = b.expires_at is None
+        if is_perm:
+            perm_cnt += 1
+            exp_short = '♾️ Perm.'
+            exp_full = 'Permanente'
+        else:
+            temp_cnt += 1
+            exp_dt_str = timezone.localtime(b.expires_at).strftime('%d/%m %H:%M')
+            exp_short = f'⏳ {exp_dt_str}'
+            exp_full = timezone.localtime(b.expires_at).strftime('%Y-%m-%d %H:%M')
+
+        banned_short = timezone.localtime(b.banned_at).strftime('%d/%m %H:%M')
+        banned_full = timezone.localtime(b.banned_at).strftime('%Y-%m-%d %H:%M:%S')
+        hits = int(b.blocked_attempts or 0)
+        total_repelled += hits
+
+        syncs = list(b.sync_records.all())
+        sync_total = len(syncs)
+        sync_ok = sum(1 for s in syncs if s.is_synced)
+        if sync_total == 0 or sync_ok == sync_total:
+            fully_synced += 1
+        sync_badge = f'✅ {sync_ok}/{sync_total}' if (sync_total > 0 and sync_ok == sync_total) else (f'⏳ {sync_ok}/{sync_total}' if sync_total > 0 else '➖ 0/0')
+
+        items.append({
+            'idx': idx,
+            'ban': b,
+            'id': b.id,
+            'ip': ip_str,
+            'flag': flag,
+            'country_code': cc,
+            'country_label': country_label,
+            'is_perm': is_perm,
+            'exp_short': exp_short,
+            'exp_full': exp_full,
+            'banned_short': banned_short,
+            'banned_full': banned_full,
+            'hits': hits,
+            'syncs': syncs,
+            'sync_ok': sync_ok,
+            'sync_total': sync_total,
+            'sync_badge': sync_badge,
+            'short_reason': _clean_ban_reason(b, ev),
+            'actor': _extract_ban_actor(b),
+            'latest_ev': ev,
+            'risk_score': rep.current_risk_score if rep else 100,
+            'violations': rep.total_violations if rep else (1 if ev else 0),
+        })
+
+    stats = {
+        'total': len(items),
+        'perm': perm_cnt,
+        'temp': temp_cnt,
+        'total_repelled': total_repelled,
+        'fully_synced': fully_synced,
+    }
+    return items, stats
+
+
+def _format_ban_item_block(item):
+    hits_str = f"🛡️ <b>{item['hits']:,}</b> rep." if item['hits'] > 0 else "🛡️ 0 rep."
+    return (
+        f"<b>#{item['idx']}</b> · <code>{html.escape(item['ip'])}</code> · {item['flag']} {html.escape(item['country_label'])}\n"
+        f"   {item['exp_short']} · 🗓 <code>{item['banned_short']}</code> · {hits_str} · {item['sync_badge']}\n"
+        f"   🎯 <i>{html.escape(item['short_reason'])}</i>"
+    )
+
+
+def _build_compact_ban_buttons(items_slice, page=1):
+    """Genera botones compactos (2 por fila para IPv4, 1 para IPv6) amigables para móvil."""
+    rows = []
+    cur_row = []
+    for it in items_slice:
+        ip_lbl = it['ip']
+        if len(ip_lbl) > 18:
+            ip_lbl = ip_lbl[:15] + '…'
+        btn = {'text': f"🔎 #{it['idx']} {ip_lbl}", 'callback_data': f"ban:detail:{it['id']}:{page}"}
+        if len(it['ip']) > 16:
+            if cur_row:
+                rows.append(cur_row)
+                cur_row = []
+            rows.append([btn])
+        else:
+            cur_row.append(btn)
+            if len(cur_row) == 2:
+                rows.append(cur_row)
+                cur_row = []
+    if cur_row:
+        rows.append(cur_row)
+    return rows
+
+
+def _send_full_active_bans_report(bot_token, chat_id, thread_id='', can_manage=False):
+    """
+    Envía el reporte COMPLETO, ordenado y vistoso de TODAS las IPs bloqueadas activas.
+    Divide automáticamente en partes numeradas (Parte 1/N, 2/N...) si supera los 3,550 chars
+    para garantizar que JAMÁS se recorte ni se pierda ningún bloqueo activo.
+    """
+    items, stats = _fetch_all_active_bans_enriched()
+    if not items:
+        _post_telegram_message(
+            bot_token,
+            chat_id,
+            "✅ <b>Sin bloqueos activos.</b>\nActualmente no hay ninguna IP bloqueada en el firewall de los proxies.",
+            "Sin bloqueos activos.",
+            thread_id=thread_id,
+        )
+        return
+
+    max_chunk_chars = 3400
+    chunks = []
+    cur_chunk = []
+    cur_len = 0
+    for it in items:
+        block = _format_ban_item_block(it)
+        block_len = len(block) + 2
+        if cur_chunk and (cur_len + block_len) > max_chunk_chars:
+            chunks.append(cur_chunk)
+            cur_chunk = [(it, block)]
+            cur_len = block_len
+        else:
+            cur_chunk.append((it, block))
+            cur_len += block_len
+    if cur_chunk:
+        chunks.append(cur_chunk)
+
+    total_parts = len(chunks)
+    ts_str = timezone.localtime().strftime('%Y-%m-%d %H:%M:%S %Z')
+
+    for p_idx, chunk in enumerate(chunks, start=1):
+        first_num = chunk[0][0]['idx']
+        last_num = chunk[-1][0]['idx']
+
+        if p_idx == 1:
+            header_lines = [
+                f"🛑 <b>REPORTE DE BLOQUEOS ACTIVOS — MITHRIL SIEM</b>",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                f"📊 <b>Activos:</b> <code>{stats['total']}</code> (♾️ {stats['perm']} Perm · ⏳ {stats['temp']} Temp)",
+                f"🛡️ <b>Intentos repelidos FW:</b> <code>{stats['total_repelled']:,}</code> · 📡 <b>Sync:</b> <code>{stats['fully_synced']}/{stats['total']}</code>",
+            ]
+            if total_parts == 1:
+                header_lines.append(f"📋 <b>Mostrando TODOS:</b> <code>#{first_num} – #{last_num}</code> de <code>{stats['total']}</code>")
+            else:
+                header_lines.append(f"📄 <b>Parte {p_idx}/{total_parts}</b> · Bloqueos <code>#{first_num} – #{last_num}</code> de <code>{stats['total']}</code>")
+            header_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+        else:
+            header_lines = [
+                f"🛑 <b>BLOQUEOS ACTIVOS — Parte {p_idx}/{total_parts}</b> (<code>#{first_num} – #{last_num}</code> de <code>{stats['total']}</code>)",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+            ]
+
+        body_blocks = [blk for _, blk in chunk]
+        msg_lines = header_lines + [""] + ["\n\n".join(body_blocks)]
+
+        reply_markup = None
+        if p_idx == total_parts:
+            msg_lines.extend([
+                "",
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                f"⏱️ <i>{html.escape(ts_str)}</i>",
+            ])
+            kb_rows = []
+            if stats['total'] <= 6:
+                kb_rows.extend(_build_compact_ban_buttons(items, page=1))
+                kb_rows.append([{'text': '🔄 Actualizar Reporte', 'callback_data': 'bans:all'}])
+            else:
+                kb_rows.append([
+                    {'text': '🔎 Inspeccionar / Revocar IP', 'callback_data': 'bans:manage:1'},
+                    {'text': '🔄 Actualizar', 'callback_data': 'bans:all'},
+                ])
+            reply_markup = {'inline_keyboard': kb_rows}
+
+        html_text = "\n".join(msg_lines)[:4050]
+        _post_telegram_message(
+            bot_token,
+            chat_id,
+            html_text,
+            html_text,
+            thread_id=thread_id,
+            reply_markup=reply_markup,
+        )
+        if p_idx < total_parts:
+            time.sleep(0.08)
+
+
+def _build_manage_bans_page(page=1, page_size=8, can_manage=False):
+    """Construye la vista paginada interactiva para inspeccionar o revocar cualquier bloqueo activo."""
+    items, stats = _fetch_all_active_bans_enriched()
+    if not items:
+        return (
+            "✅ <b>Sin bloqueos activos.</b>\nLa lista del firewall está limpia.",
+            {'inline_keyboard': [[{'text': '🔄 Actualizar', 'callback_data': 'bans:manage:1'}]]},
+        )
+
+    total_pages = max(1, math.ceil(len(items) / page_size))
+    page = max(1, min(total_pages, int(page or 1)))
+    start = (page - 1) * page_size
+    page_items = items[start:start + page_size]
+
+    lines = [
+        f"🔎 <b>GESTIÓN DE BLOQUEOS ACTIVOS ({stats['total']})</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"📊 ♾️ {stats['perm']} Perm · ⏳ {stats['temp']} Temp · 🛡️ <code>{stats['total_repelled']:,}</code> repelidos",
+        f"📄 <b>Página {page}/{total_pages}</b> · Mostrando <code>#{page_items[0]['idx']} – #{page_items[-1]['idx']}</code>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "",
+        "\n\n".join(_format_ban_item_block(it) for it in page_items),
+        "",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "👇 Toca una IP para ver su análisis completo o revocarla:",
+    ]
+
+    kb_rows = _build_compact_ban_buttons(page_items, page=page)
+
+    nav_row = []
+    if page > 1:
+        nav_row.append({'text': '◀️ Ant.', 'callback_data': f'bans:manage:{page - 1}'})
+    nav_row.append({'text': f'📄 {page}/{total_pages}', 'callback_data': f'bans:manage:{page}'})
+    if page < total_pages:
+        nav_row.append({'text': 'Sig. ▶️', 'callback_data': f'bans:manage:{page + 1}'})
+    if total_pages > 1:
+        kb_rows.append(nav_row)
+
+    kb_rows.append([
+        {'text': f'📋 Enviar TODOS ({stats["total"]})', 'callback_data': 'bans:all'},
+        {'text': '🔄 Refrescar', 'callback_data': f'bans:manage:{page}'},
+    ])
+    return "\n".join(lines)[:4050], {'inline_keyboard': kb_rows}
+
+
+def _build_ban_forensic_detail_html(ban):
+    """Construye la ficha forense completa de una IP bloqueada para verla in-place en Telegram."""
+    ip_str = str(ban.client_ip)
+    rep = IpReputation.objects.filter(client_ip=ip_str).first()
+    events = list(
+        SecurityEvent.objects.filter(client_ip=ip_str)
+        .select_related('rule', 'node')
+        .order_by('-created_at')[:5]
+    )
+    logs = list(
+        TrafficLog.objects.filter(client_ip=ip_str)
+        .select_related('node')
+        .order_by('-created_at')[:5]
+    )
+    syncs = list(ban.sync_records.select_related('node').all())
+
+    latest_ev = events[0] if events else None
+    ev_d = latest_ev.details if (latest_ev and isinstance(latest_ev.details, dict)) else {}
+    cc = (
+        (rep.country_code if (rep and rep.country_code) else '')
+        or str(ev_d.get('country_code') or ev_d.get('cf_country') or '')
+    ).strip().upper()
+    geo = resolve_geoip(ip_str, cf_country=cc, allow_network=False)
+    cc = cc or str(geo.get('country_code') or '').upper()
+    cname = str(ev_d.get('country_name') or geo.get('country_name') or cc or 'Desconocido')
+    city = str(ev_d.get('city') or geo.get('city') or '').strip()
+    geo_lbl = f"{_country_flag_emoji(cc)} {cname}" + (f" · {city}" if (city and city not in ('-', cname)) else '')
+
+    exp_lbl = timezone.localtime(ban.expires_at).strftime('%Y-%m-%d %H:%M') if ban.expires_at else '♾️ Permanente'
+    banned_lbl = timezone.localtime(ban.banned_at).strftime('%Y-%m-%d %H:%M:%S')
+    last_hit_lbl = timezone.localtime(ban.last_blocked_attempt_at).strftime('%d/%m %H:%M:%S') if ban.last_blocked_attempt_at else 'Sin reintentos'
+    actor = _extract_ban_actor(ban)
+
+    lines = [
+        f"🔬 <b>DETALLE DE IP BLOQUEADA (#{ban.id})</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"🌐 <b>IP:</b> <code>{html.escape(ip_str)}</code>",
+        f"📍 <b>Origen:</b> {html.escape(geo_lbl)}",
+        f"📅 <b>Bloqueada:</b> <code>{banned_lbl}</code>",
+        f"⏱️ <b>Expiración:</b> <code>{html.escape(exp_lbl)}</code>",
+        f"👤 <b>Aprobado por:</b> <b>{html.escape(actor)}</b>",
+        f"🛡️ <b>Repelidos FW:</b> <code>{int(ban.blocked_attempts or 0):,}</code> (Último: <code>{last_hit_lbl}</code>)",
+        f"🎯 <b>Motivo:</b> {html.escape(_clean_ban_reason(ban, latest_ev))}",
+    ]
+
+    if syncs:
+        sync_parts = []
+        for s in syncs:
+            icon = '✅' if s.is_synced else '⏳'
+            shits = f" ({s.blocked_hits} rep.)" if (s.blocked_hits or 0) > 0 else ""
+            sync_parts.append(f"{icon} {html.escape(s.node.name)}{shits}")
+        lines.append(f"📡 <b>Proxies:</b> {' · '.join(sync_parts)}")
+
+    if events:
+        lines.append("\n<b>🚨 Últimos Ataques Detectados:</b>")
+        for ev in events[:4]:
+            ts = timezone.localtime(ev.created_at).strftime('%d/%m %H:%M')
+            rcode = ev.rule.code if ev.rule else 'HEUR'
+            payload = (ev.matched_payload or '')[:95]
+            lines.append(f"• <code>{ts}</code> <b>[{html.escape(rcode)}]</b> {html.escape(payload)}")
+
+    if logs:
+        lines.append("\n<b>📋 Últimas Peticiones Capturadas:</b>")
+        for lg in logs[:4]:
+            ts = timezone.localtime(lg.created_at).strftime('%H:%M:%S')
+            q = f"?{lg.query_params}" if lg.query_params else ''
+            path = f"{lg.uri}{q}"[:72]
+            lines.append(f"• <code>{ts}</code> <code>{html.escape(lg.http_method)} {lg.status_code} {html.escape(path)}</code>")
+
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)[:3950]
 
 
@@ -631,6 +1040,127 @@ def _handle_callback_query(bot_token, cq):
             )
         return
 
+    # 4B. REENVIAR INFORME COMPLETO DE TODOS LOS BLOQUEOS ACTIVOS
+    if len(parts) == 2 and parts[0] == 'bans' and parts[1] == 'all':
+        _answer_callback_query(bot_token, cq_id, "📋 Generando reporte completo de bloqueos...")
+        _send_full_active_bans_report(bot_token, chat_id, thread_id=thread_id, can_manage=can_manage)
+        return
+
+    # 4C. GESTIÓN INTERACTIVA PAGINADA DE BLOQUEOS (IN-PLACE)
+    if len(parts) == 3 and parts[0] == 'bans' and parts[1] == 'manage':
+        try:
+            page_num = max(1, int(parts[2]))
+        except ValueError:
+            page_num = 1
+        page_html, page_markup = _build_manage_bans_page(page=page_num, page_size=8, can_manage=can_manage)
+        edited = False
+        if message_id:
+            edited = edit_telegram_message(bot_token, chat_id, int(message_id), page_html, reply_markup=page_markup)
+        if not edited:
+            _post_telegram_message(bot_token, chat_id, page_html, page_html, thread_id=thread_id, reply_markup=page_markup)
+        _answer_callback_query(bot_token, cq_id, f"📄 Página {page_num}")
+        return
+
+    # 4D. DETALLE FORENSE DE UN BLOQUEO ACTIVO (IN-PLACE)
+    if len(parts) == 4 and parts[0] == 'ban' and parts[1] == 'detail':
+        try:
+            ban_id = int(parts[2])
+            back_page = max(1, int(parts[3]))
+        except ValueError:
+            _answer_callback_query(bot_token, cq_id, "Parámetros inválidos.")
+            return
+
+        ban = ActiveBan.objects.select_related('approved_by').filter(id=ban_id).first()
+        if not ban:
+            _answer_callback_query(bot_token, cq_id, "Bloqueo no encontrado.", show_alert=True)
+            return
+
+        detail_html = _build_ban_forensic_detail_html(ban)
+        kb_rows = []
+        if can_manage and ban.is_active:
+            kb_rows.append([{'text': f"🔓 Revocar Bloqueo ({ban.client_ip})", 'callback_data': f"ban:revokem:{ban.id}:{back_page}"}])
+        kb_rows.append([
+            {'text': '⬅️ Volver a Lista', 'callback_data': f'bans:manage:{back_page}'},
+            {'text': '📋 Ver Todos', 'callback_data': 'bans:all'},
+        ])
+        markup = {'inline_keyboard': kb_rows}
+        if message_id:
+            edit_telegram_message(bot_token, chat_id, int(message_id), detail_html, reply_markup=markup)
+        else:
+            _post_telegram_message(bot_token, chat_id, detail_html, detail_html, thread_id=thread_id, reply_markup=markup)
+        _answer_callback_query(bot_token, cq_id, f"🔬 Detalle de {ban.client_ip}")
+        return
+
+    # 4E. REVOCAR BLOQUEO DESDE VISTA DE GESTIÓN (CON BOTÓN PARA VOLVER A LA LISTA)
+    if len(parts) == 4 and parts[0] == 'ban' and parts[1] == 'revokem':
+        if not can_manage:
+            _answer_callback_query(bot_token, cq_id, "⛔ No tienes permiso para revocar bloqueos.", show_alert=True)
+            return
+        try:
+            ban_id = int(parts[2])
+            back_page = max(1, int(parts[3]))
+        except ValueError:
+            _answer_callback_query(bot_token, cq_id, "Bloqueo inválido.")
+            return
+
+        ban = ActiveBan.objects.filter(id=ban_id).first()
+        if not ban:
+            _answer_callback_query(bot_token, cq_id, "Bloqueo no encontrado.", show_alert=True)
+            return
+
+        now_ts = timezone.now()
+        if ban.is_active:
+            ban.is_active = False
+            ban.revoked_at = now_ts
+            ban.revoked_by = None
+            ban.save(update_fields=['is_active', 'revoked_at', 'revoked_by'])
+
+            IpReputation.objects.filter(client_ip=ban.client_ip).update(status='MONITORED', current_risk_score=0)
+            invalidate_reputation_cache(ban.client_ip)
+            NodeBanSync.objects.filter(ban=ban).update(is_synced=False)
+
+            AuditTrail.objects.create(
+                user=None,
+                action='REVOKE_BAN_TELEGRAM',
+                target=f"IP: {ban.client_ip}",
+                details={
+                    'ban_id': ban.id,
+                    'telegram_actor': actor_label,
+                    'telegram_user_id': str(from_user.get('id', '')),
+                    'telegram_chat_id': chat_id,
+                },
+            )
+            record_security_decision_feedback(
+                decision_label='REVOKED_FALSE_POSITIVE',
+                client_ip=ban.client_ip,
+                decision_source='TELEGRAM_BOT',
+                reviewer_label=actor_label,
+                operator_note=f"Bloqueo revocado vía Telegram por {actor_label} (Motivo original: {ban.reason[:200]})",
+            )
+            _answer_callback_query(bot_token, cq_id, f"🔓 IP {ban.client_ip} desbloqueada en todos los proxies.")
+            status_line = f"🔓 <b>BLOQUEO REVOCADO</b> para <code>{html.escape(str(ban.client_ip))}</code>"
+        else:
+            _answer_callback_query(bot_token, cq_id, f"ℹ️ {ban.client_ip} ya estaba revocada.", show_alert=True)
+            status_line = f"ℹ️ <code>{html.escape(str(ban.client_ip))}</code> ya estaba revocada previamente."
+
+        ts_str = timezone.localtime(now_ts).strftime('%H:%M:%S')
+        confirm_html = (
+            f"{status_line}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Operador:</b> {html.escape(actor_label)}\n"
+            f"📡 Orden de desbloqueo en sincronización con los proxies Nginx.\n"
+            f"⏱️ <i>{ts_str}</i>"
+        )
+        confirm_kb = {
+            'inline_keyboard': [[
+                {'text': '⬅️ Volver a Gestión', 'callback_data': f'bans:manage:{back_page}'},
+                {'text': '📋 Reporte Completo', 'callback_data': 'bans:all'},
+            ]]
+        }
+        if message_id:
+            edit_telegram_message(bot_token, chat_id, int(message_id), confirm_html, reply_markup=confirm_kb)
+        return
+
     _answer_callback_query(bot_token, cq_id)
 
 
@@ -745,25 +1275,7 @@ def _handle_command_message(bot_token, msg):
         return
 
     if cmd == '/bloqueados':
-        ActiveBan.objects.filter(is_active=True, expires_at__isnull=False, expires_at__lte=timezone.now()).update(is_active=False)
-        bans = list(ActiveBan.objects.filter(is_active=True).order_by('-banned_at')[:10])
-        total_bans = ActiveBan.objects.filter(is_active=True).count()
-        if not bans:
-            _post_telegram_message(bot_token, chat_id, "✅ No hay IPs bloqueadas activas actualmente.", "Sin bloqueos activos.", thread_id=thread_id)
-            return
-
-        lines = [f"🛑 <b>Bloqueos Activos ({total_bans})</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
-        kb_rows = []
-        for b in bans:
-            exp_lbl = timezone.localtime(b.expires_at).strftime('%d/%m %H:%M') if b.expires_at else "Permanente"
-            hits = b.blocked_attempts or 0
-            hits_txt = f" · 🛡️ {hits} repelido(s)" if hits > 0 else ""
-            lines.append(f"• <code>{html.escape(str(b.client_ip))}</code> ({html.escape(exp_lbl)}){hits_txt}")
-            if can_manage and len(kb_rows) < 5:
-                kb_rows.append([{'text': f"🔓 Revocar {b.client_ip}", 'callback_data': f"ban:revoke:{b.id}"}])
-
-        markup = {'inline_keyboard': kb_rows} if kb_rows else None
-        _post_telegram_message(bot_token, chat_id, "\n".join(lines), "\n".join(lines), thread_id=thread_id, reply_markup=markup)
+        _send_full_active_bans_report(bot_token, chat_id, thread_id=thread_id, can_manage=can_manage)
         return
 
     if cmd == '/estado':
