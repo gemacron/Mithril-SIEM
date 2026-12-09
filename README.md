@@ -263,20 +263,27 @@ sudo systemctl daemon-reload && sudo systemctl restart mithril-bouncer
 ```text
 Mithril/
 ├── agent/
-│   ├── mithril_bouncer.py     # Agente con espejo de red en RAM (AF_PACKET) + ipset/monitor
-│   └── install_agent.sh       # Instalador universal (Debian/Ubuntu & Rocky/RHEL/SELinux)
+│   ├── mithril_bouncer.py     # Agente con espejo de red en RAM (AF_PACKET) + Fail2ban/ipset
+│   ├── install_agent.sh       # Instalador universal (Debian/Ubuntu & Rocky/RHEL/SELinux)
+│   └── README.md              # Guía rápida de instalación y actualización del agente
 ├── apps/
-│   ├── analytics/             # Dashboard en vivo, métricas y sincronización con PostgreSQL
-│   ├── core/                  # Inicialización del sistema y comando init_mithril_system
-│   ├── detection/             # Motor de detección Regex + Heurísticas y CRUD visual de reglas
-│   ├── mitigation/            # Gestión de IPs bloqueadas (BlockedIP) y listas blancas
-│   ├── nodes/                 # Gestión de nodos agentes, heartbeats y cálculo de RPS real
-│   ├── notifications/         # Integración de alertas en tiempo real con Telegram
-│   └── reports/               # Explorador forense de tráfico HTTP y exportación CSV/JSON
-├── templates/                 # Interfaz web táctica (Dashboard, Reglas, Nodos, Reportes)
-├── mithril_lan_proxy.py       # Proxy TCP (9900) y Receptor Syslog Universal UDP (5140)
+│   ├── analytics/             # Dashboard en vivo, mapas tácticos 2D, Live Feed y WebSockets
+│   ├── core/                  # Autenticación 2FA TOTP, RBAC (usuarios, roles y 12 permisos) e init_mithril_system
+│   ├── detection/             # Motor de detección Regex + Heurísticas, Cloudflare CIDR y CRUD de reglas
+│   ├── mitigation/            # Candidatos a bloqueo, Bloqueos Activos, inspección forense y sync con proxies
+│   ├── nodes/                 # Gestión de nodos proxy Nginx, heartbeats y telemetría en tiempo real
+│   ├── notifications/         # Alertas multi-destinatario y Bot interactivo de Telegram (Long Polling)
+│   └── reports/               # Explorador forense, Data Warehouse nocturno, Gráficos y Dataset IA/ML
+├── docs/
+│   └── PROXY_SETUP_GUIDE.md   # Guía detallada de conexión de proxies Nginx con Fail2ban
+├── mithril_siem/              # Configuración principal Django, ASGI/Daphne y Celery Beat/Worker
+├── static/                    # CSS SOC táctico, logo y JS offline (mapas, live stream y gráficos Canvas)
+├── templates/                 # Interfaz web táctica (War Room, Mitigación, Usuarios/Roles, Reportes)
+├── mithril_lan_proxy.py       # Receptor Syslog Universal UDP (5140) y puente LAN opcional
 ├── docker-compose.yml         # Orquestación de contenedores (Podman / Docker)
-└── Containerfile              # Definición de imagen de producción de Mithril SIEM
+├── Containerfile              # Definición de imagen de producción de Mithril SIEM
+├── entrypoint.sh              # Inicialización de migraciones, estáticos, Syslog UDP y Bot Telegram
+└── install_siem.sh            # Instalador automático del servidor central
 ```
 
 ---
