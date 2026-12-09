@@ -403,12 +403,16 @@ def _fetch_all_active_bans_enriched():
     return items, stats
 
 
+_BAN_ITEM_DIVIDER = "\n┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈\n"
+
+
 def _format_ban_item_block(item):
     hits_str = f"🛡️ <b>{item['hits']:,}</b> rep." if item['hits'] > 0 else "🛡️ 0 rep."
     return (
-        f"<b>#{item['idx']}</b> · <code>{html.escape(item['ip'])}</code> · {item['flag']} {html.escape(item['country_label'])}\n"
-        f"   {item['exp_short']} · 🗓 <code>{item['banned_short']}</code> · {hits_str} · {item['sync_badge']}\n"
-        f"   🎯 <i>{html.escape(item['short_reason'])}</i>"
+        f"🛑 <b>#{item['idx']}</b> · <code>{html.escape(item['ip'])}</code> · {item['flag']} {html.escape(item['country_label'])}\n"
+        f"├ {item['exp_short']} · 🗓 <code>{item['banned_short']}</code>\n"
+        f"├ {hits_str} · 📡 {item['sync_badge']}\n"
+        f"└ 🎯 <i>{html.escape(item['short_reason'])}</i>"
     )
 
 
@@ -453,13 +457,14 @@ def _send_full_active_bans_report(bot_token, chat_id, thread_id='', can_manage=F
         )
         return
 
-    max_chunk_chars = 3400
+    max_chunk_chars = 3350
+    sep_len = len(_BAN_ITEM_DIVIDER)
     chunks = []
     cur_chunk = []
     cur_len = 0
     for it in items:
         block = _format_ban_item_block(it)
-        block_len = len(block) + 2
+        block_len = len(block) + sep_len
         if cur_chunk and (cur_len + block_len) > max_chunk_chars:
             chunks.append(cur_chunk)
             cur_chunk = [(it, block)]
@@ -496,7 +501,7 @@ def _send_full_active_bans_report(bot_token, chat_id, thread_id='', can_manage=F
             ]
 
         body_blocks = [blk for _, blk in chunk]
-        msg_lines = header_lines + [""] + ["\n\n".join(body_blocks)]
+        msg_lines = header_lines + [_BAN_ITEM_DIVIDER.join(body_blocks)]
 
         reply_markup = None
         if p_idx == total_parts:
@@ -549,9 +554,7 @@ def _build_manage_bans_page(page=1, page_size=8, can_manage=False):
         f"📊 ♾️ {stats['perm']} Perm · ⏳ {stats['temp']} Temp · 🛡️ <code>{stats['total_repelled']:,}</code> repelidos",
         f"📄 <b>Página {page}/{total_pages}</b> · Mostrando <code>#{page_items[0]['idx']} – #{page_items[-1]['idx']}</code>",
         "━━━━━━━━━━━━━━━━━━━━━━",
-        "",
-        "\n\n".join(_format_ban_item_block(it) for it in page_items),
-        "",
+        _BAN_ITEM_DIVIDER.join(_format_ban_item_block(it) for it in page_items),
         "━━━━━━━━━━━━━━━━━━━━━━",
         "👇 Toca una IP para ver su análisis completo o revocarla:",
     ]
