@@ -185,15 +185,15 @@ failregex = ^MITHRIL_MANUAL_BAN <HOST>$
 ignoreregex ="""
 
     generated_fail2ban_action = """# /etc/fail2ban/action.d/mithril-smart.conf
-# Mithril SIEM - Smart Hybrid Action v2 (Sin punto y coma para INI parser de Fail2ban)
+# Mithril SIEM - Smart Hybrid Action v3 (Exact-CRLF-INPUT) (Sin OUTPUT, coincidencia exacta CRLF, sin punto y coma para INI parser)
 [Definition]
-actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 -exist
-              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
+actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b hash:ip family inet timeout 0 -exist
+              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
               iptables -C INPUT -m set --match-set mithril_f2b src -j DROP 2>/dev/null || iptables -I INPUT 1 -m set --match-set mithril_f2b src -j DROP
               ip6tables -C INPUT -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || ip6tables -I INPUT 1 -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || true
+              iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
               iptables -N MITHRIL_REALIP 2>/dev/null || true
               iptables -C INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || iptables -I INPUT 2 -p tcp -j MITHRIL_REALIP
-              iptables -C OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || iptables -I OUTPUT 1 -p tcp -j MITHRIL_REALIP
 
 actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
               iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
@@ -207,10 +207,12 @@ actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
 actioncheck = ipset list mithril_f2b >/dev/null 2>&1
 
 actionban   = ipset add mithril_f2b <ip> -exist 2>/dev/null || ipset add mithril_f2b6 <ip> -exist 2>/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
 
 actionunban = ipset del mithril_f2b <ip> -exist 2>/dev/null || ipset del mithril_f2b6 <ip> -exist 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
 

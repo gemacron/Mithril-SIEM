@@ -167,7 +167,7 @@
     <!-- TAB 2: Procedimiento Paso a Paso para Instalar y Configurar Fail2ban -->
     <div id="tab-fail2ban" class="guide-tab-content" style="display: none;">
       <div style="background: rgba(16, 185, 129, 0.06); border-left: 3px solid var(--neon-emerald); padding: 0.75rem 1rem; border-radius: 4px; margin-bottom: 1rem; font-size: 0.8rem; color: var(--text-main);">
-        🛡️ <strong>Arquitectura Universal con Fail2ban (Sin tocar Nginx):</strong> Cuando haces clic en <em>Aprobar Bloqueo</em> en Mithril, el agente ejecuta <code>fail2ban-client set mithril-jail banip &lt;IP&gt;</code>. La acción inteligente <code>mithril-smart</code> (v2) bloquea ataques directos en <code>ipset</code> y bloquea IPs reales detrás de Cloudflare vía <code>iptables MITHRIL_REALIP</code> (<code>CF-Connecting-IP</code> / <code>X-Real-IP</code>) sin tocar Nginx.
+        🛡️ <strong>Arquitectura Universal con Fail2ban v3 (Exacta, sin tocar Nginx ni OUTPUT):</strong> Cuando haces clic en <em>Aprobar Bloqueo</em> en Mithril, el agente ejecuta <code>fail2ban-client set mithril-jail banip &lt;IP&gt;</code>. La acción inteligente <code>mithril-smart</code> (v3) bloquea ataques directos en <code>ipset</code>, aplica coincidencia 100% exacta delimitada por CRLF (<code>|0d0a|</code>) solo en <code>INPUT</code> (evitando colisiones de prefijo y errores 502) y, si configuras <code>/etc/mithril/cloudflare.env</code>, bloquea directamente en el borde de Cloudflare y desactiva automáticamente el <code>TCP RST</code> local.
       </div>
 
       <div style="margin-bottom: 1rem;">
@@ -199,19 +199,19 @@ EOF</pre>
 
       <div style="margin-bottom: 1rem;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.3rem;">
-          <span style="font-size: 0.75rem; color: var(--neon-cyan); font-weight: 600;">Paso 3: Crear la Acción Híbrida v2 (/etc/fail2ban/action.d/mithril-smart.conf)</span>
+          <span style="font-size: 0.75rem; color: var(--neon-cyan); font-weight: 600;">Paso 3: Crear la Acción Híbrida v3 Exacta (/etc/fail2ban/action.d/mithril-smart.conf)</span>
           <button type="button" class="copy-btn" onclick="copyCode('code-f2b-action', this)">📋 Copiar</button>
         </div>
         <pre id="code-f2b-action" class="terminal-box">sudo tee /etc/fail2ban/action.d/mithril-smart.conf &gt;/dev/null &lt;&lt;'EOF'
-# Mithril SIEM - Smart Hybrid Action v2 (Sin punto y coma para INI parser de Fail2ban)
+# Mithril SIEM - Smart Hybrid Action v3 (Exact-CRLF-INPUT) (Sin OUTPUT, coincidencia exacta CRLF, sin punto y coma para INI parser)
 [Definition]
-actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 -exist
-              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2&gt;/dev/null || true
+actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 counters -exist 2&gt;/dev/null || ipset create mithril_f2b hash:ip family inet timeout 0 -exist
+              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 counters -exist 2&gt;/dev/null || ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2&gt;/dev/null || true
               iptables -C INPUT -m set --match-set mithril_f2b src -j DROP 2&gt;/dev/null || iptables -I INPUT 1 -m set --match-set mithril_f2b src -j DROP
               ip6tables -C INPUT -m set --match-set mithril_f2b6 src -j DROP 2&gt;/dev/null || ip6tables -I INPUT 1 -m set --match-set mithril_f2b6 src -j DROP 2&gt;/dev/null || true
+              iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2&gt;/dev/null || true
               iptables -N MITHRIL_REALIP 2&gt;/dev/null || true
               iptables -C INPUT -p tcp -j MITHRIL_REALIP 2&gt;/dev/null || iptables -I INPUT 2 -p tcp -j MITHRIL_REALIP
-              iptables -C OUTPUT -p tcp -j MITHRIL_REALIP 2&gt;/dev/null || iptables -I OUTPUT 1 -p tcp -j MITHRIL_REALIP
 
 actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2&gt;/dev/null || true
               iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2&gt;/dev/null || true
@@ -225,10 +225,12 @@ actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2&gt;/dev/null || true
 actioncheck = ipset list mithril_f2b &gt;/dev/null 2&gt;&amp;1
 
 actionban   = ipset add mithril_f2b &lt;ip&gt; -exist 2&gt;/dev/null || ipset add mithril_f2b6 &lt;ip&gt; -exist 2&gt;/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: &lt;ip&gt;" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: &lt;ip&gt;" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: &lt;ip&gt;" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: &lt;ip&gt;" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: &lt;ip&gt;|0d0a|" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: &lt;ip&gt;|0d0a|" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: &lt;ip&gt;|0d0a|" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: &lt;ip&gt;|0d0a|" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
 
 actionunban = ipset del mithril_f2b &lt;ip&gt; -exist 2&gt;/dev/null || ipset del mithril_f2b6 &lt;ip&gt; -exist 2&gt;/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: &lt;ip&gt;|0d0a|" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: &lt;ip&gt;|0d0a|" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: &lt;ip&gt;" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: &lt;ip&gt;" -j REJECT --reject-with tcp-reset 2&gt;/dev/null || true
 
@@ -263,11 +265,15 @@ sudo fail2ban-client status mithril-jail</pre>
           <span style="font-size: 0.75rem; color: var(--neon-amber); font-weight: 600;">Paso 5 (Opcional - Solo si usas Cloudflare): Configurar Token para bloqueo en el Borde de Cloudflare</span>
           <button type="button" class="copy-btn" onclick="copyCode('code-f2b-cf', this)">📋 Copiar</button>
         </div>
-        <pre id="code-f2b-cf" class="terminal-box">sudo cat &lt;&lt;'EOF' &gt; /etc/mithril/cloudflare.env
+        <pre id="code-f2b-cf" class="terminal-box">sudo tee /etc/mithril/cloudflare.env &gt;/dev/null &lt;&lt;'EOF'
 CF_API_TOKEN="TU_CLOUDFLARE_API_TOKEN"
+# Usa CF_ACCOUNT_ID (recomendado para todos tus dominios) O CF_ZONE_ID (una o varias zonas separadas por coma):
+# CF_ACCOUNT_ID="TU_CLOUDFLARE_ACCOUNT_ID"
 CF_ZONE_ID="TU_CLOUDFLARE_ZONE_ID"
+ENABLE_REALIP_RST="auto"
 EOF
-sudo chmod 600 /etc/mithril/cloudflare.env</pre>
+sudo chmod 600 /etc/mithril/cloudflare.env
+sudo systemctl restart mithril-bouncer</pre>
       </div>
     </div>
 

@@ -43,7 +43,7 @@ A diferencia de los analizadores tradicionales basados en lectura de archivos de
 - **🔍 Explorador Forense de Tráfico HTTP (`/reports/`):**
   - Búsqueda histórica sobre el 100% de las peticiones HTTP/HTTPS registradas (`TrafficLog`) filtrando por IP de origen, URI/Host o código de respuesta HTTP, más auditoría de incidentes y exportación directa a **CSV** (`?type=traffic` y `?type=events`).
 - **🛡️ Mitigación Universal con Fail2ban Smart Hybrid Action (`fail2ban`), Kernel (`ipset`) o Modo Monitor (`monitor`):**
-  - **Fail2ban Smart Hybrid Action (`--mode fail2ban`, por defecto):** Cuando el operador aprueba un bloqueo en Mithril, el agente delega el bloqueo a Fail2ban (`fail2ban-client set mithril-jail banip <IP>`). La acción híbrida `mithril-smart` bloquea automáticamente en el Kernel de Linux (`ipset`/`iptables`) para servidores sin Cloudflare o ataques directos a la IP pública, y si detecta credenciales en `/etc/mithril/cloudflare.env`, bloquea simultáneamente la IP real del atacante en el borde de Cloudflare. **Nunca modifica ni recarga archivos de Nginx.**
+  - **Fail2ban Smart Hybrid Action v3 (`--mode fail2ban`, por defecto):** Cuando el operador aprueba un bloqueo en Mithril, el agente delega el bloqueo a Fail2ban (`fail2ban-client set mithril-jail banip <IP>`). La acción híbrida v3 bloquea ataques directos en el Kernel (`ipset` en `INPUT`), aplica coincidencia exacta delimitada por CRLF (`|0d0a|`) únicamente en `INPUT` (sin tocar nunca `OUTPUT`, evitando colisiones de prefijo y cascadas `502 Bad Gateway`), y si detecta credenciales en `/etc/mithril/cloudflare.env`, bloquea simultáneamente la IPv4/IPv6 exacta del atacante en el borde de Cloudflare desactivando el `TCP RST` local. **Nunca modifica ni recarga archivos de Nginx.**
   - **Inmunidad Absoluta de Nodos Cloudflare y Detección de Evasión Directa (`🎯 DIRECTO A IP`):** Distingue el tráfico proxificado (`☁️ CF Edge`) del tráfico que golpea directamente la IP pública del servidor saltándose Cloudflare (`R-DIRECT-IP-ACCESS`), y garantiza que ningún rango de Cloudflare pueda ser bloqueado jamás.
   - **Modo Monitor Pasivo (`--mode monitor`):** Monitoreo 100% pasivo que registra todo el tráfico y alertas sin ejecutar ningún comando sobre el firewall del servidor.
   - **Autoban Human-in-the-Loop:** Cola de decisión para que el operador apruebe o descarte bloqueos sugeridos en un clic.
@@ -208,7 +208,7 @@ curl -fsSL http://IP_DE_MITHRIL:9900/nodes/install.sh | sudo bash -s -- --server
 
 > **¿Qué hace este comando automáticamente en segundos?**
 > 1. Instala `fail2ban`, `ipset` e `iptables` según tu distribución Linux.
-> 2. Configura `mithril-jail` y la acción `mithril-smart` (`Smart Hybrid Action v2`) en Fail2ban.
+> 2. Configura `mithril-jail` y la acción `mithril-smart` (`Smart Hybrid Action v3` con coincidencia exacta CRLF y sin tocar `OUTPUT`) en Fail2ban.
 > 3. Descarga `/opt/mithril-agent/mithril_bouncer.py` y activa el servicio `mithril-bouncer.service`.
 > 4. **No modifica ni recarga ningún archivo de Nginx.**
 

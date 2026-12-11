@@ -143,15 +143,15 @@ ignoreregex =
 EOF
 
 cat <<'EOF' > /etc/fail2ban/action.d/mithril-smart.conf
-# Mithril SIEM - Smart Hybrid Action v2 (Universal: Kernel ipset L3/L4 + Kernel L7 Real-IP DPI, sin punto y coma para INI parser)
+# Mithril SIEM - Smart Hybrid Action v3 (Exact-CRLF-INPUT) (Sin OUTPUT, coincidencia exacta CRLF, sin punto y coma para INI parser)
 [Definition]
-actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 -exist
-              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
+actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b hash:ip family inet timeout 0 -exist
+              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
               iptables -C INPUT -m set --match-set mithril_f2b src -j DROP 2>/dev/null || iptables -I INPUT 1 -m set --match-set mithril_f2b src -j DROP
               ip6tables -C INPUT -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || ip6tables -I INPUT 1 -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || true
+              iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
               iptables -N MITHRIL_REALIP 2>/dev/null || true
               iptables -C INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || iptables -I INPUT 2 -p tcp -j MITHRIL_REALIP
-              iptables -C OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || iptables -I OUTPUT 1 -p tcp -j MITHRIL_REALIP
 
 actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
               iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
@@ -165,10 +165,12 @@ actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
 actioncheck = ipset list mithril_f2b >/dev/null 2>&1
 
 actionban   = ipset add mithril_f2b <ip> -exist 2>/dev/null || ipset add mithril_f2b6 <ip> -exist 2>/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
 
 actionunban = ipset del mithril_f2b <ip> -exist 2>/dev/null || ipset del mithril_f2b6 <ip> -exist 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
 
@@ -190,11 +192,15 @@ EOF
 
 if [ ! -f /etc/mithril/cloudflare.env.example ]; then
     cat <<'EOF' > /etc/mithril/cloudflare.env.example
-# (Opcional) Si este servidor está detrás de Cloudflare, renombra este archivo a
-# /etc/mithril/cloudflare.env y coloca tus credenciales para que Fail2ban bloquee
-# también en el borde de Cloudflare además del Kernel Linux:
+# (Opcional - Recomendado si el proxy está detrás de Cloudflare)
+# Copia este archivo a /etc/mithril/cloudflare.env (chmod 600) para bloquear
+# atacantes con coincidencia 100% exacta directo en el Borde de Cloudflare (cero TCP RST / cero 502).
+# Usa CF_ACCOUNT_ID (cubre todos los dominios de la cuenta) O CF_ZONE_ID (una o varias zonas separadas por coma):
 CF_API_TOKEN="tu_token_cloudflare_firewall_access_rules"
+# CF_ACCOUNT_ID="tu_account_id_cloudflare"
 CF_ZONE_ID="tu_zone_id_cloudflare"
+# Control opcional de MITHRIL_REALIP TCP RST en INPUT: auto (por defecto: OFF si CF API está activa), true o false
+ENABLE_REALIP_RST="auto"
 EOF
 fi
 
@@ -272,5 +278,5 @@ echo -e " • Registros en vivo       : ${YELLOW}journalctl -u mithril-bouncer -
 echo -e " • Estado Jail Fail2ban    : ${YELLOW}fail2ban-client status mithril-jail${NC}"
 echo -e " • Ver IPs bloqueadas (F2B): ${YELLOW}fail2ban-client get mithril-jail banip${NC}"
 echo -e " • Ver IPs en Kernel ipset : ${YELLOW}ipset list mithril_f2b${NC}"
-echo -e " • (Opcional Cloudflare)   : Edita ${YELLOW}/etc/mithril/cloudflare.env${NC} con CF_API_TOKEN y CF_ZONE_ID"
+echo -e " • (Opcional Cloudflare)   : Edita ${YELLOW}/etc/mithril/cloudflare.env${NC} (chmod 600) con CF_API_TOKEN y CF_ACCOUNT_ID/CF_ZONE_ID"
 echo -e " • Nota sobre Nginx        : ${GREEN}No requiere modificar ni recargar ningún archivo de Nginx.${NC}"

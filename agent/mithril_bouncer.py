@@ -7,7 +7,7 @@ Funcionalidades:
 1. Envia Heartbeat y telemetria (CPU, RAM, version de Nginx, estado) a Mithril SIEM (Puerto 9900).
 2. Sincroniza periodicamente la lista de IPs bloqueadas (Blacklist aprobada por el operador).
 3. Aplica los bloqueos de forma automatica mediante:
-   - fail2ban (Recomendado): Delega el bloqueo a Fail2ban (`fail2ban-client set mithril-jail banip <IP>`) con Smart Hybrid Action (Kernel ipset + Cloudflare Edge API opcional, sin tocar ni recargar Nginx).
+   - fail2ban (Recomendado): Delega el bloqueo a Fail2ban (`fail2ban-client set mithril-jail banip <IP>`) con Smart Hybrid Action v3 (Kernel ipset L3/L4 + bloqueo exacto por CRLF en INPUT o Cloudflare Edge API, sin tocar OUTPUT ni recargar Nginx).
    - ipset / iptables (bloqueo directo a nivel de kernel/red, ultrarrapido, sin tocar Nginx).
    - nginx_conf (archivo dinamico /etc/nginx/conf.d/mithril_blocklist.conf + reload suave).
    - monitor (modo pasivo 100% observacion, cero bloqueos).
@@ -27,6 +27,7 @@ import subprocess
 import urllib.request
 import urllib.parse
 import urllib.error
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Forzar salida sin buffer para que systemd/journalctl muestre los logs en tiempo real
 if hasattr(sys.stdout, "reconfigure"):
@@ -35,6 +36,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(line_buffering=True)
 
 # Configuracion desde Variables de Entorno (o valores por defecto)
+AGENT_VERSION = "3.0"
 MITHRIL_URL = os.getenv("MITHRIL_URL", "http://127.0.0.1:9900").rstrip("/")
 NODE_API_KEY = os.getenv("NODE_API_KEY", "")
 SYNC_INTERVAL = int(os.getenv("SYNC_INTERVAL", "15"))  # Segundos
@@ -42,11 +44,148 @@ BLOCK_METHOD = os.getenv("BLOCK_METHOD", "fail2ban")  # 'fail2ban', 'ipset', 'ng
 FAIL2BAN_JAIL = os.getenv("FAIL2BAN_JAIL", "mithril-jail")
 NGINX_BLOCK_FILE = os.getenv("NGINX_BLOCK_FILE", "/etc/nginx/conf.d/mithril_blocklist.conf")
 SYSLOG_PORT = int(os.getenv("SYSLOG_PORT", "5140"))
+CLOUDFLARE_ENV_FILE = os.getenv("CLOUDFLARE_ENV_FILE", "/etc/mithril/cloudflare.env")
+CF_RULE_NOTE_TAG = "Mithril SIEM"
+CF_RULE_NOTE_DEFAULT = "Mithril SIEM auto-ban"
 
-if not NODE_API_KEY:
-    print("❌ [FATAL] La variable de entorno NODE_API_KEY es obligatoria.")
-    print("   Obten tu token en el panel de Mithril: Nodos -> Configurar Nodo.")
-    sys.exit(1)
+
+def _parse_env_file(path: str) -> Dict[str, str]:
+    """Lee un archivo de configuración KEY=VALUE opcional en el servidor proxy (sin exponer secretos)."""
+    values: Dict[str, str] = {}
+    if not path or not os.path.isfile(path):
+        return values
+    try:
+        st_mode = os.stat(path).st_mode
+        if st_mode & 0o004:
+            print(f"⚠️ [SEGURIDAD] {path} es legible por otros usuarios; ejecuta: sudo chmod 600 {path}")
+    except Exception:
+        pass
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                if key:
+                    values[key] = val.strip()
+    except Exception as e:
+        print(f"⚠️ [CONFIG] No se pudo leer {path}: {e}")
+    return values
+
+
+_CF_ENV_CACHE: Dict[str, str] = _parse_env_file(CLOUDFLARE_ENV_FILE)
+
+
+def _get_cfg_value(key: str, default: str = "") -> str:
+    """Obtiene un parámetro desde variable de entorno o archivo opcional /etc/mithril/cloudflare.env."""
+    env_val = os.getenv(key, "").strip()
+    if env_val:
+        return env_val
+    return _CF_ENV_CACHE.get(key, default).strip()
+
+
+def reload_optional_cloudflare_env() -> None:
+    """Recarga en memoria el archivo opcional de credenciales Cloudflare del nodo proxy."""
+    global _CF_ENV_CACHE
+    _CF_ENV_CACHE = _parse_env_file(CLOUDFLARE_ENV_FILE)
+
+
+def get_cloudflare_config() -> Dict[str, Any]:
+    """
+    Construye la configuración efectiva de Cloudflare Edge IP Access Rules API.
+    Soporta alcance a nivel de Cuenta (CF_ACCOUNT_ID, cubre todos los dominios)
+    o a nivel de Zona(s) (CF_ZONE_ID / CF_ZONE_IDS, separados por coma).
+    """
+    token = _get_cfg_value("CF_API_TOKEN")
+    account_id = _get_cfg_value("CF_ACCOUNT_ID")
+    raw_zones = _get_cfg_value("CF_ZONE_IDS") or _get_cfg_value("CF_ZONE_ID")
+    zone_ids = [z.strip() for z in raw_zones.split(",") if z.strip()]
+
+    # Ignorar valores de ejemplo sin configurar
+    if token.startswith("tu_token") or token.startswith("TU_CLOUDFLARE"):
+        token = ""
+    if account_id.startswith("tu_account") or account_id.startswith("TU_CLOUDFLARE"):
+        account_id = ""
+    zone_ids = [z for z in zone_ids if not z.startswith(("tu_zone", "TU_CLOUDFLARE"))]
+
+    endpoints: List[Tuple[str, str]] = []
+    if token and account_id:
+        endpoints.append((
+            f"account:{account_id[:6]}...",
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/firewall/access_rules/rules",
+        ))
+    elif token and zone_ids:
+        for zid in zone_ids:
+            endpoints.append((
+                f"zone:{zid[:6]}...",
+                f"https://api.cloudflare.com/client/v4/zones/{zid}/firewall/access_rules/rules",
+            ))
+
+    return {
+        "enabled": bool(token and endpoints),
+        "api_token": token,
+        "account_id": account_id,
+        "zone_ids": zone_ids,
+        "endpoints": endpoints,
+        "scope_label": (
+            "Cuenta completa (Account-level)"
+            if account_id and token
+            else (f"{len(zone_ids)} zona(s)" if zone_ids and token else "desactivado")
+        ),
+    }
+
+
+def is_cloudflare_api_configured() -> bool:
+    """Retorna True si existen credenciales válidas de Cloudflare Edge API."""
+    return bool(get_cloudflare_config()["enabled"])
+
+
+def is_realip_rst_enabled() -> bool:
+    """
+    Controla si la cadena INPUT MITHRIL_REALIP (TCP RST exacto por cabecera) debe estar activa:
+    - ENABLE_REALIP_RST=false/0/off : siempre desactivada (solo ipset + Cloudflare API si aplica).
+    - ENABLE_REALIP_RST=true/1/on   : activa únicamente en INPUT con coincidencia exacta CRLF (|0d0a|).
+    - ENABLE_REALIP_RST=auto (def.) : se desactiva automáticamente cuando Cloudflare API está configurada
+                                      (evita TCP RST contra balanceadores internos) y se activa en INPUT-only
+                                      cuando no hay API de Cloudflare.
+    """
+    mode = _get_cfg_value("ENABLE_REALIP_RST", "auto").lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    return not is_cloudflare_api_configured()
+
+
+def normalize_ip(raw_ip: str) -> str:
+    """Valida estrictamente una dirección IPv4/IPv6 y devuelve su representación canónica."""
+    if not raw_ip:
+        return ""
+    try:
+        return str(ipaddress.ip_address(str(raw_ip).strip()))
+    except ValueError:
+        return ""
+
+
+def build_realip_hex_patterns(ip: str) -> Tuple[str, str]:
+    """
+    Genera patrones exactos delimitados por CRLF (|0d0a|) en ambos extremos para xt_string --hex-string.
+    Garantiza cero colisiones de prefijo (ej. .25 jamás coincide con .250 ni con cabeceras arbitrarias).
+    """
+    canon = normalize_ip(ip)
+    if not canon:
+        raise ValueError(f"IP inválida para patrón xt_string: {ip!r}")
+    return (
+        f"|0d0a|CF-Connecting-IP: {canon}|0d0a|",
+        f"|0d0a|X-Real-IP: {canon}|0d0a|",
+    )
 
 def http_request(url, method="GET", data=None):
     """Peticion HTTP ligera utilizando urllib nativo (sin dependencias externas requeridas)"""
@@ -116,7 +255,7 @@ def get_active_connections():
         pass
     return 0
 
-_F2B_MEM_BANS = set()
+_F2B_MEM_BANS: Set[str] = set()
 
 FAIL2BAN_FILTER_CONTENT = """# Mithril SIEM - Filtro base para mithril-jail
 [Definition]
@@ -124,15 +263,28 @@ failregex = ^MITHRIL_MANUAL_BAN <HOST>$
 ignoreregex =
 """
 
-FAIL2BAN_ACTION_CONTENT = """# Mithril SIEM - Smart Hybrid Action v2 (Universal: Kernel ipset L3/L4 + Kernel L7 Real-IP DPI, sin punto y coma para INI parser)
+F2B_ACTION_MARKER_INPUT_CRLF = "Smart Hybrid Action v3 (Exact-CRLF-INPUT)"
+F2B_ACTION_MARKER_NO_RST = "Smart Hybrid Action v3 (Edge-NoRST)"
+
+
+def build_fail2ban_action_content(enable_realip_rst: bool) -> str:
+    """
+    Construye el archivo /etc/fail2ban/action.d/mithril-smart.conf (Smart Hybrid Action v3).
+    - NUNCA toca la cadena OUTPUT (elimina por completo la causa de cascadas 502 Bad Gateway en Nginx).
+    - Siempre limpia reglas legacy v2 en OUTPUT y en MITHRIL_REALIP.
+    - Cuando enable_realip_rst=True: aplica coincidencia exacta CRLF (--hex-string "|0d0a|Header: <ip>|0d0a|") solo en INPUT.
+    - Cuando enable_realip_rst=False (ej. Cloudflare Edge API activa): usa solo ipset L3/L4 en INPUT sin TCP RST L7.
+    """
+    if enable_realip_rst:
+        return f"""# Mithril SIEM - {F2B_ACTION_MARKER_INPUT_CRLF} (Sin OUTPUT, coincidencia exacta CRLF, sin punto y coma para INI parser)
 [Definition]
-actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 -exist
-              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
+actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b hash:ip family inet timeout 0 -exist
+              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
               iptables -C INPUT -m set --match-set mithril_f2b src -j DROP 2>/dev/null || iptables -I INPUT 1 -m set --match-set mithril_f2b src -j DROP
               ip6tables -C INPUT -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || ip6tables -I INPUT 1 -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || true
+              iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
               iptables -N MITHRIL_REALIP 2>/dev/null || true
               iptables -C INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || iptables -I INPUT 2 -p tcp -j MITHRIL_REALIP
-              iptables -C OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || iptables -I OUTPUT 1 -p tcp -j MITHRIL_REALIP
 
 actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
               iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
@@ -146,16 +298,51 @@ actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
 actioncheck = ipset list mithril_f2b >/dev/null 2>&1
 
 actionban   = ipset add mithril_f2b <ip> -exist 2>/dev/null || ipset add mithril_f2b6 <ip> -exist 2>/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
-              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -C MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || iptables -A MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
 
 actionunban = ipset del mithril_f2b <ip> -exist 2>/dev/null || ipset del mithril_f2b6 <ip> -exist 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
               iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
 
 [Init]
 name = mithril
 """
+    return f"""# Mithril SIEM - {F2B_ACTION_MARKER_NO_RST} (Solo ipset L3/L4 en INPUT + Cloudflare Edge API, cero TCP RST, sin punto y coma para INI parser)
+[Definition]
+actionstart = ipset create mithril_f2b hash:ip family inet timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b hash:ip family inet timeout 0 -exist
+              ipset create mithril_f2b6 hash:ip family inet6 timeout 0 counters -exist 2>/dev/null || ipset create mithril_f2b6 hash:ip family inet6 timeout 0 -exist 2>/dev/null || true
+              iptables -C INPUT -m set --match-set mithril_f2b src -j DROP 2>/dev/null || iptables -I INPUT 1 -m set --match-set mithril_f2b src -j DROP
+              ip6tables -C INPUT -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || ip6tables -I INPUT 1 -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || true
+              iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
+              iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
+              iptables -F MITHRIL_REALIP 2>/dev/null || true
+
+actionstop  = iptables -D INPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
+              iptables -D OUTPUT -p tcp -j MITHRIL_REALIP 2>/dev/null || true
+              iptables -F MITHRIL_REALIP 2>/dev/null || true
+              iptables -X MITHRIL_REALIP 2>/dev/null || true
+              iptables -D INPUT -m set --match-set mithril_f2b src -j DROP 2>/dev/null || true
+              ip6tables -D INPUT -m set --match-set mithril_f2b6 src -j DROP 2>/dev/null || true
+              ipset destroy mithril_f2b 2>/dev/null || true
+              ipset destroy mithril_f2b6 2>/dev/null || true
+
+actioncheck = ipset list mithril_f2b >/dev/null 2>&1
+
+actionban   = ipset add mithril_f2b <ip> -exist 2>/dev/null || ipset add mithril_f2b6 <ip> -exist 2>/dev/null || true
+
+actionunban = ipset del mithril_f2b <ip> -exist 2>/dev/null || ipset del mithril_f2b6 <ip> -exist 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|CF-Connecting-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --hex-string "|0d0a|X-Real-IP: <ip>|0d0a|" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "CF-Connecting-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+              iptables -D MITHRIL_REALIP -p tcp -m string --algo bm --icase --string "X-Real-IP: <ip>" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+
+[Init]
+name = mithril
+"""
+
 
 FAIL2BAN_JAIL_CONTENT = f"""# Mithril SIEM - Jail dedicado controlado por Mithril Bouncer
 [{FAIL2BAN_JAIL}]
@@ -168,33 +355,88 @@ findtime = 600
 maxretry = 1
 """
 
-def collect_blocked_hit_counters():
+_REALIP_HDR_RX = re.compile(r"(?:CF-Connecting-IP|X-Real-IP):\s*([0-9a-fA-F\.:]+)", re.IGNORECASE)
+_HEX_BLOCK_RX = re.compile(r"\|([0-9a-fA-F\s]{12,})\|")
+
+
+def _extract_realip_from_iptables_line(line_s: str) -> str:
+    """Extrae y normaliza una IP desde una línea de iptables MITHRIL_REALIP (ASCII mixto o hex puro)."""
+    m = _REALIP_HDR_RX.search(line_s)
+    if m:
+        return normalize_ip(m.group(1))
+    for hm in _HEX_BLOCK_RX.finditer(line_s):
+        hex_clean = re.sub(r"\s+", "", hm.group(1))
+        if len(hex_clean) % 2 != 0:
+            continue
+        try:
+            decoded = bytes.fromhex(hex_clean).decode("latin-1", errors="ignore")
+        except ValueError:
+            continue
+        m2 = _REALIP_HDR_RX.search(decoded)
+        if m2:
+            ip_found = normalize_ip(m2.group(1))
+            if ip_found:
+                return ip_found
+    return ""
+
+
+def parse_realip_listed_ips(iptables_output: str) -> Set[str]:
+    """Devuelve todas las IPs presentes en la cadena iptables MITHRIL_REALIP (tengan o no paquetes)."""
+    found: Set[str] = set()
+    if not iptables_output:
+        return found
+    for line in iptables_output.splitlines():
+        line_s = line.strip()
+        if not line_s or line_s.startswith(("Chain ", "pkts ", "-N ")):
+            continue
+        ip_found = _extract_realip_from_iptables_line(line_s)
+        if ip_found:
+            found.add(ip_found)
+    return found
+
+
+def parse_realip_hit_counters(iptables_output: str) -> Dict[str, int]:
+    """
+    Extrae contadores de paquetes repelidos desde la salida de `iptables -L MITHRIL_REALIP -n -v -x`.
+    Soporta tanto salida mixta ASCII/hex (`"|0d0a|CF-Connecting-IP: 1.2.3.4|0d0a|"`)
+    como salida hexadecimal pura de iptables-nft (`|0d0a4346...0d0a|`) y formato legacy.
+    """
+    hits: Dict[str, int] = {}
+    if not iptables_output:
+        return hits
+
+    for line in iptables_output.splitlines():
+        line_s = line.strip()
+        if not line_s or line_s.startswith(("Chain ", "pkts ")):
+            continue
+        parts = line_s.split()
+        if not parts or not parts[0].isdigit():
+            continue
+        pkts = int(parts[0])
+        if pkts <= 0:
+            continue
+
+        ip_found = _extract_realip_from_iptables_line(line_s)
+        if ip_found:
+            hits[ip_found] = hits.get(ip_found, 0) + pkts
+    return hits
+
+
+def collect_blocked_hit_counters() -> Dict[str, int]:
     """
     Lee los contadores exactos del kernel (iptables MITHRIL_REALIP + ipset mithril_f2b/mithril_f2b6)
     para reportar al SIEM qué IPs bloqueadas volvieron a intentar conectarse y cuántas veces fueron repelidas.
     """
-    hits = {}
-    # 1. Contadores exactos por IP en cadena L7 DPI (tráfico detrás de Cloudflare)
+    hits: Dict[str, int] = {}
+    # 1. Contadores exactos por IP en cadena L7 DPI (INPUT MITHRIL_REALIP, si está activa)
     try:
         res = subprocess.run(
             ["iptables", "-L", "MITHRIL_REALIP", "-n", "-v", "-x"],
             capture_output=True, text=True, check=False, timeout=4
         )
         if res.returncode == 0 and res.stdout:
-            for line in res.stdout.splitlines():
-                line_s = line.strip()
-                if not line_s or line_s.startswith(("Chain ", "pkts ")):
-                    continue
-                parts = line_s.split()
-                if not parts or not parts[0].isdigit():
-                    continue
-                pkts = int(parts[0])
-                if pkts <= 0:
-                    continue
-                m = re.search(r'(?:CF-Connecting-IP|X-Real-IP):\s*([0-9a-fA-F\.:]+)', line_s, re.IGNORECASE)
-                if m:
-                    ip_val = m.group(1).strip()
-                    hits[ip_val] = hits.get(ip_val, 0) + pkts
+            for ip_val, pkts in parse_realip_hit_counters(res.stdout).items():
+                hits[ip_val] = hits.get(ip_val, 0) + pkts
     except Exception:
         pass
 
@@ -209,17 +451,36 @@ def collect_blocked_hit_counters():
                 for line in res.stdout.splitlines():
                     m = re.match(r'^([0-9a-fA-F\.:]+)\s+.*?\bpackets\s+(\d+)', line.strip())
                     if m:
-                        ip_val = m.group(1).strip()
+                        ip_val = normalize_ip(m.group(1))
                         pkts = int(m.group(2))
-                        if pkts > 0:
+                        if ip_val and pkts > 0:
                             hits[ip_val] = hits.get(ip_val, 0) + pkts
         except Exception:
             pass
     return hits
 
 
-def ensure_f2b_kernel_structures():
-    """Garantiza que los conjuntos ipset (mithril_f2b / mithril_f2b6) y la cadena MITHRIL_REALIP existan en el kernel."""
+def _delete_all_iptables_rules(rule_args: List[str], max_iter: int = 10) -> int:
+    """Elimina todas las ocurrencias (incluso duplicadas) de una regla en iptables."""
+    removed = 0
+    for _ in range(max_iter):
+        res = subprocess.run(["iptables", "-D", *rule_args], capture_output=True, check=False)
+        if res.returncode != 0:
+            break
+        removed += 1
+    return removed
+
+
+def ensure_f2b_kernel_structures() -> None:
+    """
+    Garantiza la integridad de kernel de Smart Hybrid Action v3:
+    1. Crea los conjuntos ipset (mithril_f2b / mithril_f2b6) y sus reglas en INPUT.
+    2. Elimina SIEMPRE cualquier salto legacy OUTPUT -> MITHRIL_REALIP (evita 502 Bad Gateway).
+    3. Si MITHRIL_REALIP está habilitada (sin API Cloudflare): la enlaza solo en INPUT y purga reglas
+       legacy v2 sin --hex-string para garantizar cero colisiones de prefijo.
+    4. Si MITHRIL_REALIP está deshabilitada (API Cloudflare activa o ENABLE_REALIP_RST=false):
+       desvincula INPUT -> MITHRIL_REALIP y vacía la cadena para evitar TCP RST en balanceadores.
+    """
     try:
         subprocess.run(["ipset", "create", "mithril_f2b", "hash:ip", "family", "inet", "timeout", "0", "counters", "-exist"], capture_output=True, check=False)
         subprocess.run(["ipset", "create", "mithril_f2b6", "hash:ip", "family", "inet6", "timeout", "0", "counters", "-exist"], capture_output=True, check=False)
@@ -227,42 +488,231 @@ def ensure_f2b_kernel_structures():
             subprocess.run(["iptables", "-I", "INPUT", "1", "-m", "set", "--match-set", "mithril_f2b", "src", "-j", "DROP"], capture_output=True, check=False)
         if subprocess.run(["ip6tables", "-C", "INPUT", "-m", "set", "--match-set", "mithril_f2b6", "src", "-j", "DROP"], capture_output=True, check=False).returncode != 0:
             subprocess.run(["ip6tables", "-I", "INPUT", "1", "-m", "set", "--match-set", "mithril_f2b6", "src", "-j", "DROP"], capture_output=True, check=False)
-        subprocess.run(["iptables", "-N", "MITHRIL_REALIP"], capture_output=True, check=False)
-        if subprocess.run(["iptables", "-C", "INPUT", "-p", "tcp", "-j", "MITHRIL_REALIP"], capture_output=True, check=False).returncode != 0:
-            subprocess.run(["iptables", "-I", "INPUT", "2", "-p", "tcp", "-j", "MITHRIL_REALIP"], capture_output=True, check=False)
-        if subprocess.run(["iptables", "-C", "OUTPUT", "-p", "tcp", "-j", "MITHRIL_REALIP"], capture_output=True, check=False).returncode != 0:
-            subprocess.run(["iptables", "-I", "OUTPUT", "1", "-p", "tcp", "-j", "MITHRIL_REALIP"], capture_output=True, check=False)
-    except Exception:
-        pass
 
-def sync_f2b_kernel_ip(ip, ban=True):
-    """Sincroniza una IP directamente en mithril_f2b/mithril_f2b6 y en MITHRIL_REALIP como garantía de kernel."""
-    try:
-        set_name = "mithril_f2b6" if ":" in ip else "mithril_f2b"
-        if ban:
-            subprocess.run(["ipset", "add", set_name, ip, "-exist"], capture_output=True, check=False)
-            for hdr in (f"CF-Connecting-IP: {ip}", f"X-Real-IP: {ip}"):
-                chk = subprocess.run(
-                    ["iptables", "-C", "MITHRIL_REALIP", "-p", "tcp", "-m", "string", "--algo", "bm", "--icase", "--string", hdr, "-j", "REJECT", "--reject-with", "tcp-reset"],
-                    capture_output=True, check=False
+        # NUNCA permitir MITHRIL_REALIP en OUTPUT (previene corte de sockets Nginx -> backend y errores 502)
+        removed_out = _delete_all_iptables_rules(["OUTPUT", "-p", "tcp", "-j", "MITHRIL_REALIP"])
+        if removed_out > 0:
+            print(f"🧹 [MIGRACIÓN v3] Eliminadas {removed_out} regla(s) legacy OUTPUT -> MITHRIL_REALIP (cero 502 en Nginx).")
+
+        if is_realip_rst_enabled():
+            subprocess.run(["iptables", "-N", "MITHRIL_REALIP"], capture_output=True, check=False)
+            if subprocess.run(["iptables", "-C", "INPUT", "-p", "tcp", "-j", "MITHRIL_REALIP"], capture_output=True, check=False).returncode != 0:
+                subprocess.run(["iptables", "-I", "INPUT", "2", "-p", "tcp", "-j", "MITHRIL_REALIP"], capture_output=True, check=False)
+            # Purgar reglas legacy v2 (--string sin delimitador CRLF --hex-string) para garantizar coincidencia exacta
+            s_res = subprocess.run(["iptables", "-S", "MITHRIL_REALIP"], capture_output=True, text=True, check=False)
+            if s_res.returncode == 0 and s_res.stdout:
+                has_legacy = any(
+                    ln.strip().startswith("-A MITHRIL_REALIP ") and "--hex-string" not in ln
+                    for ln in s_res.stdout.splitlines()
                 )
-                if chk.returncode != 0:
-                    subprocess.run(
-                        ["iptables", "-A", "MITHRIL_REALIP", "-p", "tcp", "-m", "string", "--algo", "bm", "--icase", "--string", hdr, "-j", "REJECT", "--reject-with", "tcp-reset"],
-                        capture_output=True, check=False
-                    )
+                if has_legacy:
+                    subprocess.run(["iptables", "-F", "MITHRIL_REALIP"], capture_output=True, check=False)
+                    print("🧹 [MIGRACIÓN v3] Reglas legacy sin delimitador CRLF purgadas de MITHRIL_REALIP; recargando reglas exactas.")
         else:
-            subprocess.run(["ipset", "del", set_name, ip, "-exist"], capture_output=True, check=False)
-            for hdr in (f"CF-Connecting-IP: {ip}", f"X-Real-IP: {ip}"):
-                subprocess.run(
-                    ["iptables", "-D", "MITHRIL_REALIP", "-p", "tcp", "-m", "string", "--algo", "bm", "--icase", "--string", hdr, "-j", "REJECT", "--reject-with", "tcp-reset"],
-                    capture_output=True, check=False
-                )
+            _delete_all_iptables_rules(["INPUT", "-p", "tcp", "-j", "MITHRIL_REALIP"])
+            subprocess.run(["iptables", "-F", "MITHRIL_REALIP"], capture_output=True, check=False)
+    except Exception as e:
+        print(f"⚠️ [KERNEL] Aviso verificando estructuras de firewall: {e}")
+
+
+def sync_f2b_kernel_ip(ip: str, ban: bool = True) -> None:
+    """Sincroniza una IP en mithril_f2b/mithril_f2b6 y (si aplica) con coincidencia exacta CRLF en MITHRIL_REALIP."""
+    canon_ip = normalize_ip(ip)
+    if not canon_ip:
+        return
+    try:
+        set_name = "mithril_f2b6" if ":" in canon_ip else "mithril_f2b"
+        hex_patterns = build_realip_hex_patterns(canon_ip)
+        legacy_patterns = (f"CF-Connecting-IP: {canon_ip}", f"X-Real-IP: {canon_ip}")
+
+        if ban:
+            subprocess.run(["ipset", "add", set_name, canon_ip, "-exist"], capture_output=True, check=False)
+            if is_realip_rst_enabled():
+                for hex_pat in hex_patterns:
+                    rule = [
+                        "MITHRIL_REALIP", "-p", "tcp", "-m", "string", "--algo", "bm",
+                        "--icase", "--hex-string", hex_pat, "-j", "REJECT", "--reject-with", "tcp-reset",
+                    ]
+                    chk = subprocess.run(["iptables", "-C", *rule], capture_output=True, check=False)
+                    if chk.returncode != 0:
+                        subprocess.run(["iptables", "-A", *rule], capture_output=True, check=False)
+        else:
+            subprocess.run(["ipset", "del", set_name, canon_ip, "-exist"], capture_output=True, check=False)
+            for hex_pat in hex_patterns:
+                _delete_all_iptables_rules([
+                    "MITHRIL_REALIP", "-p", "tcp", "-m", "string", "--algo", "bm",
+                    "--icase", "--hex-string", hex_pat, "-j", "REJECT", "--reject-with", "tcp-reset",
+                ])
+            # Limpiar también posibles reglas legacy v2
+            for leg_pat in legacy_patterns:
+                _delete_all_iptables_rules([
+                    "MITHRIL_REALIP", "-p", "tcp", "-m", "string", "--algo", "bm",
+                    "--icase", "--string", leg_pat, "-j", "REJECT", "--reject-with", "tcp-reset",
+                ])
     except Exception:
         pass
 
-def init_fail2ban():
-    """Verifica que Fail2ban y el jail 'mithril-jail' esten activos; los provisiona o actualiza si existen los binarios."""
+
+def _cf_api_request(url: str, token: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+    """Ejecuta una petición autenticada contra la API v4 de Cloudflare (urllib nativo, sin exponer token)."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": f"Mithril-Bouncer/{AGENT_VERSION}",
+    }
+    encoded = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=encoded, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {"error": raw[:300]}
+        return e.code, parsed
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+
+def _is_cloudflare_blockable_ip(ip_s: str) -> Optional[Tuple[str, str]]:
+    """
+    Valida que una IP sea pública/enrutable en Internet y no pertenezca a Cloudflare ni a infraestructura propia.
+    Devuelve (target, canonical_ip) donde target es 'ip' (IPv4) o 'ip6' (IPv6), o None si no debe enviarse a CF.
+    """
+    canon = normalize_ip(ip_s)
+    if not canon:
+        return None
+    if is_cf_ip(canon) or is_protected_infra_ip(canon):
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(canon)
+    except ValueError:
+        return None
+    if not ip_obj.is_global:
+        return None
+    target = "ip6" if ip_obj.version == 6 else "ip"
+    return target, canon
+
+
+def sync_cloudflare_edge_bans(target_ips: List[str]) -> bool:
+    """
+    Sincroniza bloqueos exactos por IP en el borde de Cloudflare (IP Access Rules API v4).
+    - Soporta Account-level (CF_ACCOUNT_ID) o Zone-level (CF_ZONE_ID / CF_ZONE_IDS).
+    - Soporta IPv4 (target='ip') e IPv6 (target='ip6') con coincidencia 100% exacta y cero 502.
+    - Gestiona EXCLUSIVAMENTE reglas creadas por Mithril (notes con 'Mithril SIEM') sin alterar reglas manuales.
+    - Idempotente y seguro cuando múltiples proxies comparten la misma cuenta/zona de Cloudflare.
+    """
+    cfg = get_cloudflare_config()
+    if not cfg["enabled"]:
+        return True
+
+    token: str = cfg["api_token"]
+    endpoints: List[Tuple[str, str]] = cfg["endpoints"]
+
+    desired_map: Dict[str, str] = {}  # canonical_ip -> target ('ip' | 'ip6')
+    for raw_ip in target_ips:
+        parsed = _is_cloudflare_blockable_ip(raw_ip)
+        if parsed:
+            target, canon = parsed
+            desired_map[canon] = target
+
+    all_ok = True
+    for scope_label, base_url in endpoints:
+        # 1. Listar reglas existentes creadas por Mithril SIEM (paginado)
+        existing_rules: Dict[str, List[str]] = {}  # canonical_ip -> [rule_id, ...]
+        page = 1
+        list_ok = True
+        while True:
+            query = urllib.parse.urlencode({
+                "mode": "block",
+                "match": "all",
+                "notes": CF_RULE_NOTE_TAG,
+                "per_page": 100,
+                "page": page,
+            })
+            code, body = _cf_api_request(f"{base_url}?{query}", token, method="GET")
+            if code != 200 or not body.get("success"):
+                errs = body.get("errors") or body.get("error") or f"HTTP {code}"
+                print(f"⚠️ [CLOUDFLARE {scope_label}] Error consultando Access Rules: {errs}")
+                list_ok = False
+                all_ok = False
+                break
+            for rule in body.get("result") or []:
+                note_txt = str(rule.get("notes") or "")
+                if CF_RULE_NOTE_TAG.lower() not in note_txt.lower():
+                    continue
+                if rule.get("mode") != "block":
+                    continue
+                rcfg = rule.get("configuration") or {}
+                if rcfg.get("target") not in ("ip", "ip6"):
+                    continue
+                r_ip = normalize_ip(str(rcfg.get("value") or ""))
+                r_id = str(rule.get("id") or "").strip()
+                if r_ip and r_id:
+                    existing_rules.setdefault(r_ip, []).append(r_id)
+            total_pages = int((body.get("result_info") or {}).get("total_pages") or 1)
+            if page >= total_pages:
+                break
+            page += 1
+
+        if not list_ok:
+            continue
+
+        existing_ips = set(existing_rules.keys())
+        desired_ips = set(desired_map.keys())
+        to_add = sorted(desired_ips - existing_ips)
+        to_del = sorted(existing_ips - desired_ips)
+        added_cnt = 0
+        deleted_cnt = 0
+
+        # 2. Crear bloqueos nuevos en Cloudflare Edge
+        for ip_val in to_add:
+            payload = {
+                "mode": "block",
+                "configuration": {
+                    "target": desired_map[ip_val],
+                    "value": ip_val,
+                },
+                "notes": CF_RULE_NOTE_DEFAULT,
+            }
+            code, body = _cf_api_request(base_url, token, method="POST", payload=payload)
+            if code in (200, 201) and body.get("success"):
+                added_cnt += 1
+                print(f"☁️🔒 [CLOUDFLARE {scope_label}] IP {ip_val} bloqueada con coincidencia exacta en el borde.")
+            else:
+                errors_list = body.get("errors") if isinstance(body.get("errors"), list) else []
+                is_duplicate = any(
+                    (isinstance(err, dict) and (err.get("code") == 10009 or "duplicate" in str(err.get("message", "")).lower()))
+                    for err in errors_list
+                )
+                if is_duplicate:
+                    print(f"☁️ℹ️ [CLOUDFLARE {scope_label}] IP {ip_val} ya contaba con regla activa en Cloudflare.")
+                else:
+                    print(f"⚠️ [CLOUDFLARE {scope_label}] Error bloqueando {ip_val} (HTTP {code}): {errors_list or body.get('error')}")
+                    all_ok = False
+
+        # 3. Eliminar reglas de Mithril cuyas IPs fueron revocadas/desbloqueadas
+        for ip_val in to_del:
+            for rule_id in existing_rules.get(ip_val, []):
+                code, body = _cf_api_request(f"{base_url}/{rule_id}", token, method="DELETE")
+                if code == 200 and body.get("success") or code == 404:
+                    deleted_cnt += 1
+                    print(f"☁️🔓 [CLOUDFLARE {scope_label}] IP {ip_val} desbloqueada del borde de Cloudflare.")
+                else:
+                    print(f"⚠️ [CLOUDFLARE {scope_label}] Error desbloqueando {ip_val} (HTTP {code}): {body.get('errors') or body.get('error')}")
+                    all_ok = False
+
+        if added_cnt or deleted_cnt or not existing_ips:
+            print(f"☁️✅ [CLOUDFLARE {scope_label}] Sincronización Edge exacta: {len(desired_ips)} IP(s) bloqueada(s) (+{added_cnt}/-{deleted_cnt}).")
+
+    return all_ok
+
+
+def init_fail2ban() -> bool:
+    """Verifica que Fail2ban y el jail 'mithril-jail' estén activos; los provisiona o migra automáticamente a v3."""
     try:
         ensure_f2b_kernel_structures()
         need_reload = False
@@ -277,18 +727,22 @@ def init_fail2ban():
                 f.write(FAIL2BAN_FILTER_CONTENT)
             need_reload = True
 
+        realip_rst = is_realip_rst_enabled()
+        expected_marker = F2B_ACTION_MARKER_INPUT_CRLF if realip_rst else F2B_ACTION_MARKER_NO_RST
+        action_content = build_fail2ban_action_content(realip_rst)
+
         action_path = "/etc/fail2ban/action.d/mithril-smart.conf"
         write_action = not os.path.exists(action_path)
         if not write_action:
             try:
                 with open(action_path, "r") as f:
-                    if "Smart Hybrid Action v2" not in f.read():
+                    if expected_marker not in f.read():
                         write_action = True
             except Exception:
                 write_action = True
         if write_action:
             with open(action_path, "w") as f:
-                f.write(FAIL2BAN_ACTION_CONTENT)
+                f.write(action_content)
             need_reload = True
 
         if not os.path.exists("/etc/fail2ban/jail.d/mithril.local"):
@@ -305,7 +759,7 @@ def init_fail2ban():
         ensure_f2b_kernel_structures()
         chk2 = subprocess.run(["fail2ban-client", "status", FAIL2BAN_JAIL], capture_output=True, text=True, check=False)
         if chk2.returncode == 0:
-            print(f"🛡️ [FAIL2BAN] Jail '{FAIL2BAN_JAIL}' (Smart Hybrid Action v2) activo y listo.")
+            print(f"🛡️ [FAIL2BAN] Jail '{FAIL2BAN_JAIL}' ({expected_marker}) activo y listo.")
             return True
         return False
     except FileNotFoundError:
@@ -314,26 +768,22 @@ def init_fail2ban():
         print(f"⚠️ [FAIL2BAN] Aviso verificando Fail2ban: {e}")
         return False
 
-def get_fail2ban_banned_ips():
-    """Obtiene el conjunto de IPs actualmente bloqueadas en el jail de Fail2ban e ipset."""
-    banned = set()
+def get_fail2ban_banned_ips() -> Set[str]:
+    """Obtiene el conjunto de IPs actualmente bloqueadas en Fail2ban, ipset y MITHRIL_REALIP."""
+    banned: Set[str] = set()
     # 1. Consultar estado del jail en Fail2ban
     try:
         st = subprocess.run(["fail2ban-client", "status", FAIL2BAN_JAIL], capture_output=True, text=True, check=False)
         if st.returncode == 0 and "Banned IP list:" in st.stdout:
             after = st.stdout.split("Banned IP list:", 1)[1].splitlines()[0]
             for tok in after.replace(",", " ").split():
-                clean_ip = tok.strip()
-                if clean_ip and clean_ip not in ("-", "None", ""):
-                    try:
-                        ipaddress.ip_address(clean_ip)
-                        banned.add(clean_ip)
-                    except ValueError:
-                        pass
+                clean_ip = normalize_ip(tok)
+                if clean_ip:
+                    banned.add(clean_ip)
     except Exception:
         pass
 
-    # 2. Consultar también directamente el ipset de Fail2ban en el kernel
+    # 2. Consultar directamente los conjuntos ipset (soporta filas con 'packets X bytes Y')
     for set_name in ("mithril_f2b", "mithril_f2b6"):
         try:
             res = subprocess.run(["ipset", "list", set_name], capture_output=True, text=True, check=False)
@@ -344,17 +794,23 @@ def get_fail2ban_banned_ips():
                         in_members = True
                         continue
                     if in_members:
-                        cand = line.strip()
-                        if cand:
-                            try:
-                                ipaddress.ip_address(cand)
-                                banned.add(cand)
-                            except ValueError:
-                                pass
+                        parts = line.strip().split()
+                        if parts:
+                            clean_ip = normalize_ip(parts[0])
+                            if clean_ip:
+                                banned.add(clean_ip)
         except Exception:
             pass
 
-    # 3. Incluir memoria interna si Fail2ban/ipset no reportaron nada
+    # 3. Consultar reglas presentes en MITHRIL_REALIP para garantizar limpieza de huérfanas al desbloquear
+    try:
+        res = subprocess.run(["iptables", "-L", "MITHRIL_REALIP", "-n", "-v", "-x"], capture_output=True, text=True, check=False, timeout=4)
+        if res.returncode == 0 and res.stdout:
+            banned.update(parse_realip_listed_ips(res.stdout))
+    except Exception:
+        pass
+
+    # 4. Incluir memoria interna si Fail2ban/ipset no reportaron nada
     if not banned and _F2B_MEM_BANS:
         banned.update(_F2B_MEM_BANS)
     return banned
@@ -386,30 +842,37 @@ def init_firewall():
         except Exception as e:
             print(f"⚠️ [FIREWALL] Error iniciando ipset: {e}")
 
-def apply_blocklist(banned_ips):
+def apply_blocklist(banned_ips: List[str]) -> bool:
     """
     Sincroniza la lista de IPs denegadas aprobadas por el operador en Mithril SIEM.
-    - Protege siempre contra bloqueo accidental de nodos de Cloudflare o IPs internas.
-    - Con BLOCK_METHOD='fail2ban' (por defecto): delega a Fail2ban ('mithril-jail') sin tocar Nginx.
-    - Con BLOCK_METHOD='ipset': aplica en kernel ipset sin tocar Nginx.
+    - Valida y normaliza estrictamente cada IP (cero inyección, cero colisiones de prefijo).
+    - Protege siempre contra bloqueo accidental de nodos de Cloudflare o IPs internas/WAN propias.
+    - Con BLOCK_METHOD='fail2ban' (por defecto): aplica Smart Hybrid Action v3 (ipset L3/L4 +
+      coincidencia exacta CRLF en INPUT o Cloudflare Edge Access Rules API, sin tocar OUTPUT ni Nginx).
+    - Con BLOCK_METHOD='ipset': aplica en kernel ipset (+ Cloudflare Edge API si está configurada).
     - Con BLOCK_METHOD='nginx_conf': escribe archivo de Nginx y recarga suavemente.
+    - Retorna True si la sincronización (incluido Cloudflare Edge API si aplica) finalizó sin errores.
     """
-    # Filtro de inmunidad absoluta para rangos de Cloudflare, IP WAN propia e IPs del balanceador/SIEM
-    safe_ips = []
+    # Filtro de validación estricta e inmunidad absoluta para Cloudflare, IP WAN propia e IPs del balanceador/SIEM
+    safe_ips: List[str] = []
+    seen_ips: Set[str] = set()
     for raw_ip in banned_ips:
-        ip = str(raw_ip).strip()
-        if not ip:
+        ip = normalize_ip(str(raw_ip))
+        if not ip or ip in seen_ips:
             continue
         if is_cf_ip(ip) or is_protected_infra_ip(ip):
             print(f"🛡️ [INMUNIDAD] Ignorando IP protegida (Cloudflare/Infraestructura Propia): {ip}")
             continue
+        seen_ips.add(ip)
         safe_ips.append(ip)
 
     if BLOCK_METHOD == "monitor":
         print(f"👁️ [MONITOR-PASIVO] {len(safe_ips)} IPs en lista negra (modo solo lectura, sin tocar firewall ni Nginx).")
-        return
+        return True
 
-    # 1. MODO RECOMENDADO: Fail2ban Smart Hybrid Action (Universal con o sin Cloudflare, sin tocar Nginx)
+    cf_ok = True
+
+    # 1. MODO RECOMENDADO: Fail2ban Smart Hybrid Action v3 (Exacta, sin OUTPUT, sin tocar Nginx)
     if BLOCK_METHOD == "fail2ban":
         if init_fail2ban():
             current_f2b = get_fail2ban_banned_ips()
@@ -426,7 +889,7 @@ def apply_blocklist(banned_ips):
                 else:
                     print(f"⚠️ [FAIL2BAN] Error bloqueando {ip}: {res.stderr.strip() or res.stdout.strip()}")
 
-            # Garantizar que todas las IPs activas esten cargadas en mithril_f2b y MITHRIL_REALIP
+            # Garantizar que todas las IPs activas estén cargadas en mithril_f2b y (si aplica) MITHRIL_REALIP exacto
             for ip in sorted(target_set):
                 sync_f2b_kernel_ip(ip, ban=True)
 
@@ -436,8 +899,16 @@ def apply_blocklist(banned_ips):
                 _F2B_MEM_BANS.discard(ip)
                 print(f"🔓 [FAIL2BAN] IP {ip} desbloqueada de jail '{FAIL2BAN_JAIL}' e ipset.")
 
-            print(f"✅ [FAIL2BAN] Sincronización activa: {len(target_set)} IPs bloqueadas en '{FAIL2BAN_JAIL}' e ipset (Cero cambios en Nginx).")
-            return
+            if is_cloudflare_api_configured():
+                cf_ok = sync_cloudflare_edge_bans(safe_ips)
+
+            mode_desc = (
+                "ipset + Cloudflare Edge API (sin TCP RST)"
+                if is_cloudflare_api_configured() and not is_realip_rst_enabled()
+                else ("ipset + MITHRIL_REALIP exacto CRLF solo INPUT" if is_realip_rst_enabled() else "ipset L3/L4")
+            )
+            print(f"✅ [FAIL2BAN v3] Sincronización activa: {len(target_set)} IP(s) bloqueada(s) [{mode_desc}] (Cero cambios en Nginx).")
+            return cf_ok
         else:
             print("⚠️ [FAIL2BAN] Servicio Fail2ban no disponible localmente; aplicando respaldo en Kernel ipset.")
 
@@ -448,13 +919,17 @@ def apply_blocklist(banned_ips):
             subprocess.run(["ipset", "create", "mithril_temp", "hash:ip", "-exist"], check=True)
             subprocess.run(["ipset", "flush", "mithril_temp"], check=True)
             for ip in safe_ips:
-                subprocess.run(["ipset", "add", "mithril_temp", ip, "-exist"], check=True)
+                if ":" not in ip:
+                    subprocess.run(["ipset", "add", "mithril_temp", ip, "-exist"], check=True)
             subprocess.run(["ipset", "swap", "mithril_temp", "mithril_blacklist"], check=True)
             subprocess.run(["ipset", "destroy", "mithril_temp"], check=True)
-            print(f"✅ [IPSET] {len(safe_ips)} IPs bloqueadas en kernel/firewall (Cero cambios en Nginx).")
+            if is_cloudflare_api_configured():
+                cf_ok = sync_cloudflare_edge_bans(safe_ips)
+            print(f"✅ [IPSET] {len(safe_ips)} IP(s) bloqueada(s) en kernel/firewall (Cero cambios en Nginx).")
         except Exception as e:
             print(f"⚠️ [IPSET] Error aplicando bloqueo por ipset: {e}")
-        return
+            return False
+        return cf_ok
 
     # 3. Modo legacy: Bloqueo en archivo de Nginx (solo si se selecciona explícitamente BLOCK_METHOD=nginx_conf)
     if BLOCK_METHOD == "nginx_conf":
@@ -473,8 +948,11 @@ def apply_blocklist(banned_ips):
                 print(f"✅ [NGINX] {len(safe_ips)} IPs sincronizadas en {NGINX_BLOCK_FILE} y Nginx recargado.")
             else:
                 print(f"❌ [NGINX] Error en sintaxis de Nginx: {test.stderr}")
+                return False
         except Exception as e:
             print(f"⚠️ [NGINX] Error escribiendo lista de bloqueo en Nginx: {e}")
+            return False
+    return True
 
 HTTP_METHODS_BYTES = (
     b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ",
@@ -584,16 +1062,24 @@ def discover_own_public_wan_ip():
 _OWN_HOST_IPS = get_own_interface_ips()
 _LOCAL_NODE_IPS = sorted(ip for ip in _OWN_HOST_IPS if not ip.startswith("127.") and ip != "::1")
 _MITHRIL_SIEM_HOST = urllib.parse.urlparse(MITHRIL_URL).hostname or "127.0.0.1"
-_OWN_PUBLIC_WAN_IP = discover_own_public_wan_ip()
+_OWN_PUBLIC_WAN_IP = ""
 _EXTRA_PROTECTED_IPS = {
     x.strip() for x in os.getenv("PROTECTED_IPS", "").split(",") if x.strip()
 }
 _OWN_PROTECTED_WAN_IPS = (
     set(_OWN_HOST_IPS)
     | {_MITHRIL_SIEM_HOST}
-    | ({_OWN_PUBLIC_WAN_IP} if _OWN_PUBLIC_WAN_IP else set())
     | _EXTRA_PROTECTED_IPS
 )
+
+
+def init_runtime_identity() -> None:
+    """Inicializa la IP Pública WAN autodescubierta al arrancar el agente (evita I/O de red al importar el módulo)."""
+    global _OWN_PUBLIC_WAN_IP
+    wan_ip = discover_own_public_wan_ip()
+    if wan_ip:
+        _OWN_PUBLIC_WAN_IP = wan_ip
+        _OWN_PROTECTED_WAN_IPS.add(wan_ip)
 
 def is_own_balancer_ip(ip_s):
     """True solo si la IP es loopback o pertenece a la interfaz de red propia de este servidor"""
@@ -953,11 +1439,23 @@ def kernel_network_mirror_worker():
 
 def main():
     global BLOCK_METHOD, SYNC_INTERVAL, _OWN_PUBLIC_WAN_IP
+    if not NODE_API_KEY:
+        print("❌ [FATAL] La variable de entorno NODE_API_KEY es obligatoria.")
+        print("   Obten tu token en el panel de Mithril: Nodos -> Configurar Nodo.")
+        sys.exit(1)
+
+    reload_optional_cloudflare_env()
+    init_runtime_identity()
+    cf_cfg = get_cloudflare_config()
+    realip_rst = is_realip_rst_enabled()
+
     print("=" * 60)
-    print("🛡️  MITHRIL BOUNCER AGENT v2.1 - INICIADO")
+    print(f"🛡️  MITHRIL BOUNCER AGENT v{AGENT_VERSION} - INICIADO")
     print(f"   SIEM Destino   : {MITHRIL_URL}")
     print(f"   Metodo Bloqueo : {BLOCK_METHOD} (Jail: {FAIL2BAN_JAIL})")
     print(f"   Intervalo Sync : {SYNC_INTERVAL} segundos")
+    print(f"   Cloudflare API : {'ACTIVA (' + cf_cfg['scope_label'] + ')' if cf_cfg['enabled'] else 'No configurada (/etc/mithril/cloudflare.env)'}")
+    print(f"   RealIP RST L7  : {'ACTIVO (solo INPUT, coincidencia exacta CRLF)' if realip_rst else 'DESACTIVADO (cero TCP RST sobre balanceadores)'}")
     if _OWN_PUBLIC_WAN_IP:
         print(f"   IP Pública WAN : {_OWN_PUBLIC_WAN_IP}")
     print("=" * 60)
@@ -965,7 +1463,8 @@ def main():
     init_firewall()
     t_mirror = threading.Thread(target=kernel_network_mirror_worker, daemon=True)
     t_mirror.start()
-    last_banned_set = None
+    last_banned_set: Optional[Set[str]] = None
+    last_failed_sync_ts = 0.0
     last_wan_probe = time.time() if _OWN_PUBLIC_WAN_IP else 0.0
 
     env_lat = os.getenv("NODE_LAT", "").strip()
@@ -1020,10 +1519,16 @@ def main():
         if status_code == 200:
             banned_ips = sync_resp.get("banned_ips", [])
             current_set = set(banned_ips)
-            # Reaplicar si cambio el conjunto de IPs o es la primera sincronizacion
-            if last_banned_set is None or current_set != last_banned_set:
-                apply_blocklist(banned_ips)
-                last_banned_set = current_set
+            # Reaplicar si cambió el conjunto, es la primera sincronización o corresponde reintentar un fallo transitorio
+            should_retry = last_failed_sync_ts > 0.0 and (now_t - last_failed_sync_ts) >= 60.0
+            if last_banned_set is None or current_set != last_banned_set or should_retry:
+                sync_ok = apply_blocklist(banned_ips)
+                if sync_ok:
+                    last_banned_set = current_set
+                    last_failed_sync_ts = 0.0
+                else:
+                    last_banned_set = current_set
+                    last_failed_sync_ts = now_t
         else:
             print(f"⚠️ [SYNC-BANS] Error sincronizando lista de bans ({status_code})")
 
