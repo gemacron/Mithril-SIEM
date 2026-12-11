@@ -16,6 +16,8 @@ from apps.detection.engine import (
     is_private_local_ip,
     is_own_infrastructure_ip,
     is_own_public_wan_ip,
+    get_own_public_wan_ips,
+    get_own_internal_infra_ips,
     resolve_geoip,
     sync_unbanned_threats_to_candidates,
     invalidate_reputation_cache,
@@ -982,6 +984,7 @@ def api_node_sync_bans(request):
     active_bans = ActiveBan.objects.filter(is_active=True)
     # Filtro de seguridad absoluto: bajo ninguna circunstancia sincronizar una IP de Cloudflare ni de la propia infraestructura
     ban_ips = [b.client_ip for b in active_bans if not is_cloudflare_ip(b.client_ip) and not is_own_infrastructure_ip(b.client_ip)]
+    protected_ips = sorted(get_own_public_wan_ips() | get_own_internal_infra_ips())
 
     # Confirmar sincronización para este nodo en cada bloqueo activo
     now_ts = timezone.now()
@@ -996,5 +999,6 @@ def api_node_sync_bans(request):
         'status': 'ok',
         'node': node.name,
         'count': len(ban_ips),
-        'banned_ips': ban_ips
+        'banned_ips': ban_ips,
+        'protected_ips': protected_ips,
     })

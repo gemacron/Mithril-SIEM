@@ -132,7 +132,7 @@ esac
 
 # 5. Configuración de Fail2ban Smart Hybrid Action (Universal con o sin Cloudflare, sin tocar Nginx)
 echo -e "\n${CYAN}🛡️  [3/6] Configurando Fail2ban Smart Hybrid Action (mithril-jail)...${NC}"
-mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/action.d /etc/fail2ban/jail.d /etc/mithril
+mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/action.d /etc/fail2ban/jail.d
 touch /var/log/mithril-fail2ban.log
 
 cat <<'EOF' > /etc/fail2ban/filter.d/mithril-empty.conf
@@ -189,20 +189,6 @@ bantime  = -1
 findtime = 600
 maxretry = 1
 EOF
-
-if [ ! -f /etc/mithril/cloudflare.env.example ]; then
-    cat <<'EOF' > /etc/mithril/cloudflare.env.example
-# (Opcional - Recomendado si el proxy está detrás de Cloudflare)
-# Copia este archivo a /etc/mithril/cloudflare.env (chmod 600) para bloquear
-# atacantes con coincidencia 100% exacta directo en el Borde de Cloudflare (cero TCP RST / cero 502).
-# Usa CF_ACCOUNT_ID (cubre todos los dominios de la cuenta) O CF_ZONE_ID (una o varias zonas separadas por coma):
-CF_API_TOKEN="tu_token_cloudflare_firewall_access_rules"
-# CF_ACCOUNT_ID="tu_account_id_cloudflare"
-CF_ZONE_ID="tu_zone_id_cloudflare"
-# Control opcional de MITHRIL_REALIP TCP RST en INPUT: auto (por defecto: OFF si CF API está activa), true o false
-ENABLE_REALIP_RST="auto"
-EOF
-fi
 
 systemctl enable --now fail2ban 2>/dev/null || true
 systemctl restart fail2ban 2>/dev/null || fail2ban-client reload 2>/dev/null || true
@@ -278,5 +264,5 @@ echo -e " • Registros en vivo       : ${YELLOW}journalctl -u mithril-bouncer -
 echo -e " • Estado Jail Fail2ban    : ${YELLOW}fail2ban-client status mithril-jail${NC}"
 echo -e " • Ver IPs bloqueadas (F2B): ${YELLOW}fail2ban-client get mithril-jail banip${NC}"
 echo -e " • Ver IPs en Kernel ipset : ${YELLOW}ipset list mithril_f2b${NC}"
-echo -e " • (Opcional Cloudflare)   : Edita ${YELLOW}/etc/mithril/cloudflare.env${NC} (chmod 600) con CF_API_TOKEN y CF_ACCOUNT_ID/CF_ZONE_ID"
+echo -e " • Ver reglas exactas L7   : ${YELLOW}iptables -L MITHRIL_REALIP -n -v${NC}"
 echo -e " • Nota sobre Nginx        : ${GREEN}No requiere modificar ni recargar ningún archivo de Nginx.${NC}"

@@ -167,7 +167,7 @@
     <!-- TAB 2: Procedimiento Paso a Paso para Instalar y Configurar Fail2ban -->
     <div id="tab-fail2ban" class="guide-tab-content" style="display: none;">
       <div style="background: rgba(16, 185, 129, 0.06); border-left: 3px solid var(--neon-emerald); padding: 0.75rem 1rem; border-radius: 4px; margin-bottom: 1rem; font-size: 0.8rem; color: var(--text-main);">
-        🛡️ <strong>Arquitectura Universal con Fail2ban v3 (Exacta, sin tocar Nginx ni OUTPUT):</strong> Cuando haces clic en <em>Aprobar Bloqueo</em> en Mithril, el agente ejecuta <code>fail2ban-client set mithril-jail banip &lt;IP&gt;</code>. La acción inteligente <code>mithril-smart</code> (v3) bloquea ataques directos en <code>ipset</code>, aplica coincidencia 100% exacta delimitada por CRLF (<code>|0d0a|</code>) solo en <code>INPUT</code> (evitando colisiones de prefijo y errores 502) y, si configuras <code>/etc/mithril/cloudflare.env</code>, bloquea directamente en el borde de Cloudflare y desactiva automáticamente el <code>TCP RST</code> local.
+        🛡️ <strong>Arquitectura Universal con Fail2ban v3 (Exacta, sin tocar Nginx ni OUTPUT):</strong> Cuando haces clic en <em>Aprobar Bloqueo</em> en Mithril, el agente ejecuta <code>fail2ban-client set mithril-jail banip &lt;IP&gt;</code>. La acción inteligente <code>mithril-smart</code> (v3) bloquea ataques directos en <code>ipset</code> (L3/L4) y aplica coincidencia 100% exacta delimitada por CRLF (<code>|0d0a|</code>) sobre la IP real del cliente (<code>CF-Connecting-IP</code> / <code>X-Real-IP</code>) únicamente en <code>INPUT</code>, manteniendo inmunidad absoluta para rangos de Cloudflare, IPs públicas WAN propias, nodos proxy y balanceadores internos.
       </div>
 
       <div style="margin-bottom: 1rem;">
@@ -187,7 +187,7 @@ sudo dnf install -y epel-release && sudo dnf install -y fail2ban ipset iptables 
           <span style="font-size: 0.75rem; color: var(--neon-cyan); font-weight: 600;">Paso 2: Crear el filtro base y archivo de log de control</span>
           <button type="button" class="copy-btn" onclick="copyCode('code-f2b-filter', this)">📋 Copiar</button>
         </div>
-        <pre id="code-f2b-filter" class="terminal-box">sudo mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/action.d /etc/fail2ban/jail.d /etc/mithril
+        <pre id="code-f2b-filter" class="terminal-box">sudo mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/action.d /etc/fail2ban/jail.d
 sudo touch /var/log/mithril-fail2ban.log
 
 sudo tee /etc/fail2ban/filter.d/mithril-empty.conf &gt;/dev/null &lt;&lt;'EOF'
@@ -239,7 +239,7 @@ name = mithril
 EOF</pre>
       </div>
 
-      <div style="margin-bottom: 1rem;">
+      <div>
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.3rem;">
           <span style="font-size: 0.75rem; color: var(--neon-cyan); font-weight: 600;">Paso 4: Crear el Jail de Mithril (/etc/fail2ban/jail.d/mithril.local) y Activar Fail2ban</span>
           <button type="button" class="copy-btn" onclick="copyCode('code-f2b-jail', this)">📋 Copiar</button>
@@ -258,22 +258,6 @@ EOF
 sudo systemctl enable --now fail2ban
 sudo fail2ban-client reload
 sudo fail2ban-client status mithril-jail</pre>
-      </div>
-
-      <div>
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.3rem;">
-          <span style="font-size: 0.75rem; color: var(--neon-amber); font-weight: 600;">Paso 5 (Opcional - Solo si usas Cloudflare): Configurar Token para bloqueo en el Borde de Cloudflare</span>
-          <button type="button" class="copy-btn" onclick="copyCode('code-f2b-cf', this)">📋 Copiar</button>
-        </div>
-        <pre id="code-f2b-cf" class="terminal-box">sudo tee /etc/mithril/cloudflare.env &gt;/dev/null &lt;&lt;'EOF'
-CF_API_TOKEN="TU_CLOUDFLARE_API_TOKEN"
-# Usa CF_ACCOUNT_ID (recomendado para todos tus dominios) O CF_ZONE_ID (una o varias zonas separadas por coma):
-# CF_ACCOUNT_ID="TU_CLOUDFLARE_ACCOUNT_ID"
-CF_ZONE_ID="TU_CLOUDFLARE_ZONE_ID"
-ENABLE_REALIP_RST="auto"
-EOF
-sudo chmod 600 /etc/mithril/cloudflare.env
-sudo systemctl restart mithril-bouncer</pre>
       </div>
     </div>
 
