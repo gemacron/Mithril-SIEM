@@ -126,7 +126,8 @@ def _format_alert_messages(title, message, severity='HIGH'):
 def _post_telegram_message(bot_token, chat_id, html_text, plain_text, thread_id='', reply_markup=None):
     """
     Envía un mensaje individual a Telegram usando parse_mode=HTML (inmune a _, [, * y payloads).
-    Soporta botones interactivos (InlineKeyboardMarkup) y fallback automático a texto plano.
+    Incluye reintentos automáticos con backoff corto (hasta 3 intentos) ante timeouts,
+    errores 5xx o rate-limit 429, más fallback automático a texto plano.
     Retorna (ok: bool, err_msg: str, message_id: int | None).
     """
     token = _clean_token(bot_token)
@@ -146,60 +147,68 @@ def _post_telegram_message(bot_token, chat_id, html_text, plain_text, thread_id=
     if reply_markup:
         payload['reply_markup'] = reply_markup
 
-    try:
-        resp = requests.post(url, json=payload, timeout=8)
+    last_err = "Error desconocido enviando a Telegram."
+    backoffs = (0.8, 2.0)
+
+    for attempt in range(3):
         try:
-            data = resp.json()
-        except Exception:
-            data = None
-
-        if resp.status_code == 200 and (not isinstance(data, dict) or data.get('ok', True)):
-            msg_id = (data.get('result') or {}).get('message_id') if isinstance(data, dict) else None
-            return True, '', msg_id
-
-        # Respaldo ante rate-limit corto (429)
-        if resp.status_code == 429 and isinstance(data, dict):
-            retry_after = int((data.get('parameters') or {}).get('retry_after', 1) or 1)
-            if retry_after <= 3:
-                time.sleep(retry_after)
-                resp2 = requests.post(url, json=payload, timeout=8)
-                try:
-                    data2 = resp2.json()
-                except Exception:
-                    data2 = None
-                if resp2.status_code == 200:
-                    msg_id = (data2.get('result') or {}).get('message_id') if isinstance(data2, dict) else None
-                    return True, '', msg_id
-
-        # Respaldo automático en texto plano si Telegram rechazó el marcado HTML
-        desc_low = str((data or {}).get('description', '') if isinstance(data, dict) else resp.text).lower()
-        if resp.status_code == 400 and ('parse entities' in desc_low or 'unsupported start tag' in desc_low):
-            plain_payload = {
-                'chat_id': cid,
-                'text': plain_text,
-                'disable_web_page_preview': True,
-            }
-            if 'message_thread_id' in payload:
-                plain_payload['message_thread_id'] = payload['message_thread_id']
-            if reply_markup:
-                plain_payload['reply_markup'] = reply_markup
-            resp_fb = requests.post(url, json=plain_payload, timeout=8)
+            resp = requests.post(url, json=payload, timeout=8)
             try:
-                data_fb = resp_fb.json()
+                data = resp.json()
             except Exception:
-                data_fb = None
-            if resp_fb.status_code == 200:
-                msg_id = (data_fb.get('result') or {}).get('message_id') if isinstance(data_fb, dict) else None
-                return True, '', msg_id
-            return False, _parse_telegram_error(resp_fb.status_code, data_fb, resp_fb.text), None
+                data = None
 
-        return False, _parse_telegram_error(resp.status_code, data, resp.text), None
-    except requests.exceptions.Timeout:
-        return False, "Tiempo de espera agotado (timeout) conectando con api.telegram.org. Verifica salida HTTPS (puerto 443).", None
-    except requests.exceptions.ConnectionError as e:
-        return False, f"Sin conexión de red hacia api.telegram.org (DNS/Firewall/HTTPS): {str(e)[:140]}", None
-    except Exception as e:
-        return False, f"Error inesperado enviando a Telegram: {e}", None
+            if resp.status_code == 200 and (not isinstance(data, dict) or data.get('ok', True)):
+                msg_id = (data.get('result') or {}).get('message_id') if isinstance(data, dict) else None
+                return True, '', msg_id
+
+            # Respaldo ante rate-limit corto (429) o error transitorio 5xx
+            if resp.status_code == 429 and isinstance(data, dict) and attempt < 2:
+                retry_after = int((data.get('parameters') or {}).get('retry_after', 1) or 1)
+                time.sleep(min(max(1, retry_after), 4))
+                continue
+            if 500 <= resp.status_code <= 599 and attempt < 2:
+                last_err = _parse_telegram_error(resp.status_code, data, resp.text)
+                time.sleep(backoffs[attempt])
+                continue
+
+            # Respaldo automático en texto plano si Telegram rechazó el marcado HTML
+            desc_low = str((data or {}).get('description', '') if isinstance(data, dict) else resp.text).lower()
+            if resp.status_code == 400 and ('parse entities' in desc_low or 'unsupported start tag' in desc_low):
+                plain_payload = {
+                    'chat_id': cid,
+                    'text': plain_text,
+                    'disable_web_page_preview': True,
+                }
+                if 'message_thread_id' in payload:
+                    plain_payload['message_thread_id'] = payload['message_thread_id']
+                if reply_markup:
+                    plain_payload['reply_markup'] = reply_markup
+                resp_fb = requests.post(url, json=plain_payload, timeout=8)
+                try:
+                    data_fb = resp_fb.json()
+                except Exception:
+                    data_fb = None
+                if resp_fb.status_code == 200:
+                    msg_id = (data_fb.get('result') or {}).get('message_id') if isinstance(data_fb, dict) else None
+                    return True, '', msg_id
+                return False, _parse_telegram_error(resp_fb.status_code, data_fb, resp_fb.text), None
+
+            return False, _parse_telegram_error(resp.status_code, data, resp.text), None
+        except requests.exceptions.Timeout:
+            last_err = "Tiempo de espera agotado (timeout) conectando con api.telegram.org. Verifica salida HTTPS (puerto 443)."
+            if attempt < 2:
+                time.sleep(backoffs[attempt])
+                continue
+        except requests.exceptions.ConnectionError as e:
+            last_err = f"Sin conexión de red hacia api.telegram.org (DNS/Firewall/HTTPS): {str(e)[:140]}"
+            if attempt < 2:
+                time.sleep(backoffs[attempt])
+                continue
+        except Exception as e:
+            return False, f"Error inesperado enviando a Telegram: {e}", None
+
+    return False, last_err, None
 
 
 def edit_telegram_message(bot_token, chat_id, message_id, html_text, reply_markup=None):
@@ -263,7 +272,7 @@ def build_revoke_keyboard(ban_id):
     }
 
 
-def build_candidate_alert_html(candidate, last_event=None, is_cf=False, cf_node_ip='', country_name='', node_name=''):
+def build_candidate_alert_html(candidate, last_event=None, is_cf=False, cf_node_ip='', country_name='', node_name='', force_escalation=False):
     """
     Construye una alerta forense enriquecida en HTML seguro con toda la evidencia necesaria
     para que el operador decida bloquear o descartar directamente desde Telegram.
@@ -272,9 +281,9 @@ def build_candidate_alert_html(candidate, last_event=None, is_cf=False, cf_node_
     ev_details = ev.details if (ev and isinstance(ev.details, dict)) else {}
 
     eff_score = int(candidate.accumulated_score or 80)
-    sev = 'CRITICAL' if eff_score >= 85 else 'HIGH'
+    sev = 'CRITICAL' if (eff_score >= 85 or force_escalation) else 'HIGH'
     sev_badge = '🔴 CRÍTICA' if sev == 'CRITICAL' else '🟠 ALTA'
-    ts_str = timezone.localtime(candidate.created_at or timezone.now()).strftime('%Y-%m-%d %H:%M:%S %Z')
+    ts_str = timezone.localtime(timezone.now() if force_escalation else (candidate.created_at or timezone.now())).strftime('%Y-%m-%d %H:%M:%S %Z')
 
     c_name = country_name or ev_details.get('country_name') or ev_details.get('country_code') or 'Desconocido'
     city = ev_details.get('city') or ''
@@ -292,9 +301,14 @@ def build_candidate_alert_html(candidate, last_event=None, is_cf=False, cf_node_
     cf_ray = ev_details.get('cf_ray') or ''
     matched_payload = (ev.matched_payload if ev else '') or candidate.suggested_reason or ''
 
+    header_line = (
+        f"<b>🚨🔥 ESCALAMIENTO CRÍTICO / ATAQUE ACTIVO (#{candidate.id})</b>"
+        if force_escalation
+        else f"<b>🚨 Nuevo Candidato a Bloqueo (#{candidate.id})</b>"
+    )
     lines = [
         f"🛡️ <b>[MITHRIL SIEM]</b> · {sev_badge}",
-        f"<b>🚨 Nuevo Candidato a Bloqueo (#{candidate.id})</b>",
+        header_line,
         "━━━━━━━━━━━━━━━━━━━━━━",
         f"🌐 <b>IP Atacante:</b> <code>{html.escape(str(candidate.client_ip))}</code>",
         f"📍 <b>Origen:</b> {html.escape(str(geo_label))}",
@@ -513,10 +527,12 @@ def _matches_recipient_filters(recipient, severity, event_type):
         return False
     if ev == 'node_offline' and not recipient.notify_on_node_offline:
         return False
+    if ev == 'dos_attack' and not (recipient.notify_on_ban_candidate or recipient.notify_on_node_offline):
+        return False
     return True
 
 
-def _dispatch_batch_worker(bot_token, targets, html_text, plain_text, config_id=None, candidate_id=None):
+def _dispatch_batch_worker(bot_token, targets, html_text, plain_text, config_id=None, candidate_id=None, allow_duplicate_candidate=False):
     """
     Hilo dedicado no bloqueante que entrega la alerta a todos los destinatarios seleccionados,
     guarda los message_id si es un candidato (para sincronizar botones), actualiza métricas y registra errores.
@@ -528,7 +544,7 @@ def _dispatch_batch_worker(bot_token, targets, html_text, plain_text, config_id=
 
     try:
         for idx, tgt in enumerate(targets):
-            if candidate_id and TelegramCandidateMessage.objects.filter(
+            if candidate_id and not allow_duplicate_candidate and TelegramCandidateMessage.objects.filter(
                 candidate_id=candidate_id, chat_id=str(tgt['chat_id'])
             ).exists():
                 continue
@@ -649,10 +665,12 @@ def send_telegram_alert(title, message, severity='HIGH', event_type='general'):
         return False
 
 
-def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_node_ip='', country_name='', node_name=''):
+def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_node_ip='', country_name='', node_name='', force_escalation=False):
     """
     Envía una alerta forense enriquecida de Candidato a Bloqueo con botones interactivos
     (Ver Evidencia, Bloquear 24h / 7d / Permanente, Descartar) adaptados al permiso de cada destinatario.
+    Si force_escalation=True (ataque DoS/DDoS activo o RCE HTTP 200), permite re-notificar incluso
+    cuando el candidato PENDING ya existía previamente, respetando un cooldown anti-spam de 120s por IP.
     """
     try:
         config = TelegramConfig.objects.first()
@@ -669,15 +687,22 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
         if not is_enabled or not bot_token:
             return False
 
-        # Deduplicación estricta: jamás enviar dos alertas seguidas para el mismo candidato o misma IP (< 120s)
-        cand_key = f"cand:{candidate.id}"
-        ip_key = f"ip:{str(candidate.client_ip).strip()}"
-        if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, cand_key, ttl_sec=300.0):
-            return False
-        if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, ip_key, ttl_sec=120.0):
-            return False
-        if TelegramCandidateMessage.objects.filter(candidate_id=candidate.id).exists():
-            return False
+        # Deduplicación estricta: jamás spammear la misma IP en menos de 120s, pero permitir re-alerta en escalamiento crítico
+        ip_clean = str(candidate.client_ip).strip()
+        if force_escalation:
+            if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, f"esc:{ip_clean}", ttl_sec=120.0):
+                return False
+            # Actualizar también el slot estándar para evitar doble envío en paralelo
+            _claim_dedup_slot(_TG_CANDIDATE_DEDUP, f"ip:{ip_clean}", ttl_sec=120.0)
+        else:
+            cand_key = f"cand:{candidate.id}"
+            ip_key = f"ip:{ip_clean}"
+            if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, cand_key, ttl_sec=300.0):
+                return False
+            if not _claim_dedup_slot(_TG_CANDIDATE_DEDUP, ip_key, ttl_sec=120.0):
+                return False
+            if TelegramCandidateMessage.objects.filter(candidate_id=candidate.id).exists():
+                return False
 
         ensure_legacy_recipients_migrated(config)
         html_text, plain_text, sev = build_candidate_alert_html(
@@ -687,6 +712,7 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
             cf_node_ip=cf_node_ip,
             country_name=country_name,
             node_name=node_name,
+            force_escalation=force_escalation,
         )
 
         active_recipients = list(TelegramRecipient.objects.filter(is_active=True))
@@ -719,7 +745,7 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
         config_id = config.id if config else None
         threading.Thread(
             target=_dispatch_batch_worker,
-            args=(bot_token, targets, html_text, plain_text, config_id, candidate.id),
+            args=(bot_token, targets, html_text, plain_text, config_id, candidate.id, force_escalation),
             daemon=True,
         ).start()
         return True

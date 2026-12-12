@@ -5,6 +5,7 @@ from django.db import models
 from django.utils import timezone
 
 _NODE_OFFLINE_ALERT_COOLDOWN = {}
+_NODE_DEGRADED_ALERT_COOLDOWN = {}
 
 class ProxyNode(models.Model):
     STATUS_CHOICES = [
@@ -79,6 +80,36 @@ class ProxyNode(models.Model):
         except Exception:
             return self.current_rps
 
+    def notify_degraded_if_needed(self, live_rps=None):
+        """Envía alerta inmediata por Telegram cuando un nodo proxy supera su umbral max_rps_alert_threshold (cooldown 300s)."""
+        if not self.notify_on_degraded:
+            return False
+        eff_rps = int(live_rps if live_rps is not None else (self.current_rps or 0))
+        thr = max(1, int(self.max_rps_alert_threshold or 1000))
+        if eff_rps < thr:
+            return False
+        now_m = time.monotonic()
+        node_k = str(self.id)
+        if (now_m - _NODE_DEGRADED_ALERT_COOLDOWN.get(node_k, 0.0)) < 300.0:
+            return False
+        _NODE_DEGRADED_ALERT_COOLDOWN[node_k] = now_m
+        try:
+            from apps.notifications.services import send_telegram_alert
+            return bool(send_telegram_alert(
+                title="⚠️ Proxy Nginx Saturado (Alto Tráfico / Posible DoS)",
+                message=(
+                    f"Nodo Proxy: {self.name} ({self.ip_address})\n"
+                    f"Ubicación: {self.location_label or 'N/A'}\n"
+                    f"Tráfico actual: {eff_rps} req/s (umbral alerta: {thr} req/s)\n"
+                    f"CPU: {self.cpu_usage:.1f}% · RAM: {self.memory_usage:.1f}% · Conexiones: {self.active_connections}\n"
+                    f"Acción: Revisa /pendientes y /estado en Telegram para contener posibles atacantes."
+                ),
+                severity='CRITICAL',
+                event_type='dos_attack',
+            ))
+        except Exception:
+            return False
+
     def update_heartbeat(self, rps=None, cpu=None, ram=None, active_conns=None, nginx_ver="", public_ip=None, latitude=None, longitude=None):
         self.last_heartbeat = timezone.now()
         computed_rps = self.compute_live_rps()
@@ -138,6 +169,8 @@ class ProxyNode(models.Model):
             self.status = 'ONLINE'
 
         self.save(update_fields=list(dict.fromkeys(update_fields)))
+        if self.status == 'DEGRADED':
+            self.notify_degraded_if_needed(self.current_rps)
 
     def check_health(self):
         if not self.monitoring_enabled:
@@ -203,6 +236,8 @@ class ProxyNode(models.Model):
             self.status = new_status
             self.current_rps = live_rps
             self.save(update_fields=['status', 'current_rps', 'last_heartbeat'])
+        if new_status == 'DEGRADED':
+            self.notify_degraded_if_needed(live_rps)
 
         return self.status
 

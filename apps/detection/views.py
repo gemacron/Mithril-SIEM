@@ -18,6 +18,7 @@ from apps.core.permissions import (
 from .models import SecurityRule, TrafficLog, SecurityEvent
 from .engine import (
     process_incoming_log,
+    process_incoming_logs_batch,
     invalidate_rules_cache,
     sync_cloudflare_ips,
     get_cloudflare_sync_status,
@@ -248,10 +249,7 @@ def api_ingest(request):
     if resolved_items:
         try:
             with transaction.atomic():
-                for item, target_node in resolved_items:
-                    process_incoming_log(item, node=target_node, defer_node_update=True)
-                    touched_counts[target_node.id] = touched_counts.get(target_node.id, 0) + 1
-                    processed_count += 1
+                processed_count, touched_counts = process_incoming_logs_batch(resolved_items)
         except Exception as batch_err:
             # Respaldo granular por registro si un log puntual del lote falló
             processed_count = 0
@@ -259,23 +257,32 @@ def api_ingest(request):
             print(f"Lote atómico degradado a modo individual ({batch_err})")
             for item, target_node in resolved_items:
                 try:
-                    process_incoming_log(item, node=target_node, defer_node_update=True)
-                    touched_counts[target_node.id] = touched_counts.get(target_node.id, 0) + 1
-                    processed_count += 1
+                    if process_incoming_log(item, node=target_node, defer_node_update=True) is not None:
+                        touched_counts[target_node.id] = touched_counts.get(target_node.id, 0) + 1
+                        processed_count += 1
                 except Exception as e:
                     print(f"Error procesando log individual: {e}")
 
-    # Actualizar ProxyNode UNA sola vez por lote (sin contención de locks fila por fila ni SELECT COUNT(*))
+    # Actualizar ProxyNode UNA sola vez por lote y detectar saturación DEGRADED en tiempo real
     now_m = time.monotonic()
     now_ts = timezone.now()
+    nodes_by_id = {n.id: n for n in by_ip.values()}
+    for n in by_key.values():
+        nodes_by_id[n.id] = n
+
     for node_id, batch_cnt in touched_counts.items():
         update_kwargs = {'total_logs_processed': F('total_logs_processed') + batch_cnt}
         if (now_m - _LAST_NODE_HB_DB_SYNC.get(node_id, 0.0)) >= 5.0:
             _LAST_NODE_HB_DB_SYNC[node_id] = now_m
             live_rps = get_node_live_rps(node_id)
+            node_obj = nodes_by_id.get(node_id)
             update_kwargs['last_heartbeat'] = now_ts
             update_kwargs['current_rps'] = live_rps
-            update_kwargs['status'] = 'ONLINE'
+            if node_obj and live_rps >= max(1, int(node_obj.max_rps_alert_threshold or 1000)):
+                update_kwargs['status'] = 'DEGRADED'
+                node_obj.notify_degraded_if_needed(live_rps)
+            else:
+                update_kwargs['status'] = 'ONLINE'
         ProxyNode.objects.filter(id=node_id).update(**update_kwargs)
 
     if processed_count == 0 and rejected_count > 0:

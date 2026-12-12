@@ -61,12 +61,16 @@ _CANDIDATE_CREATE_LOCK = threading.Lock()
 
 # Contadores deslizantes en memoria RAM (cero SELECT COUNT(*) en PostgreSQL por petición)
 _MEM_WINDOW_LOCK = threading.Lock()
-_MEM_REQ_WINDOW = {}        # client_ip -> deque[monotonic_ts]
-_MEM_AUTH_FAIL_WINDOW = {}  # client_ip -> deque[monotonic_ts]
-_MEM_404_WINDOW = {}        # client_ip -> deque[(monotonic_ts, uri_path)]
-_MEM_EXT_PROBE_WINDOW = {}  # client_ip -> deque[(monotonic_ts, pure_path_ext)]
-_MEM_NODE_RPS_WINDOW = {}   # node_id_str -> deque[monotonic_ts]
-_REP_MEM_CACHE = {}         # client_ip -> (status_str, monotonic_ts)
+_MEM_REQ_WINDOW = {}            # client_ip -> deque[monotonic_ts]
+_MEM_REQ_BURST_10S = {}         # client_ip -> deque[monotonic_ts] (detección rápida de ráfagas en 10s)
+_MEM_ENDPOINT_IP_WINDOW = {}    # (client_ip, endpoint_key) -> deque[monotonic_ts]
+_MEM_ENDPOINT_WRITE_WINDOW = {} # (client_ip, endpoint_key) -> deque[monotonic_ts]
+_MEM_ENDPOINT_GLOBAL_WINDOW = {}# endpoint_key -> deque[(monotonic_ts, client_ip, status_code)]
+_MEM_AUTH_FAIL_WINDOW = {}      # client_ip -> deque[monotonic_ts]
+_MEM_404_WINDOW = {}            # client_ip -> deque[(monotonic_ts, uri_path)]
+_MEM_EXT_PROBE_WINDOW = {}      # client_ip -> deque[(monotonic_ts, pure_path_ext)]
+_MEM_NODE_RPS_WINDOW = {}       # node_id_str -> deque[monotonic_ts]
+_REP_MEM_CACHE = {}             # client_ip -> (status_str, monotonic_ts)
 
 _BROWSER_UA_RX = re.compile(
     r'Mozilla/5\.0\s*\([^)]+\).*(?:AppleWebKit/|Gecko/|Firefox/|Edg/|Chrome/|Safari/)',
@@ -79,9 +83,89 @@ _AUTOMATION_UA_RX = re.compile(
     re.IGNORECASE,
 )
 _HIGH_CONFIDENCE_WEBSHELL_RX = re.compile(
-    r'(?i)(?:^|/)(?:shell|webshell|c99|r57|wso|b374k|alfa|alfa-rex|cmd|backdoor|eval-stdin|'
-    r'phpunit|xmlrpc|wp-login|wp-config|adminer|phpinfo|pma|filemanager|upload_shell)\.(?:php\d?|phtml|aspx?|jsp|jspx|cgi|pl|sh)$'
+    r'(?i)(?:(?:^|/)(?:shell|webshell|c99|r57|wso|b374k|alfa|alfa-rex|cmd|backdoor|eval-stdin|'
+    r'phpunit|xmlrpc|wp-login|wp-config|adminer|phpinfo|pma|filemanager|upload_shell|probe)\.(?:php\d?|phtml|phar|pht|aspx?|jsp|jspx|cgi|pl|sh)$'
+    r'|(?:^|/)(?:rce[_-]?probe|rce\d+|rcephp|rcedir|webshell)[a-z0-9_.-]*(?:/|$))'
 )
+_ALWAYS_DANGEROUS_RCE_EXT_RX = re.compile(
+    r'\.(?:phtml|phar|pht|php[34578]|phps|pgif)$',
+    re.IGNORECASE,
+)
+_ENHANCED_AUTH_BRUTE_REGEX = (
+    r'(login|auth|admin|signin|signup|token|session|oauth|wp-login|xmlrpc|'
+    r'reset|forgot|recover|password|restore|otp|verify|2fa|mfa)'
+)
+_DOS_ESCALATION_RULE_CODES = frozenset({
+    'R-HTTP-FLOOD-DOS',
+    'R-ENDPOINT-DOS-BURST',
+    'R-DDOS-ENDPOINT-SURGE',
+})
+_TELEMETRY_INGEST_SUFFIXES = ('/gelf', '/v1/logs', '/v1/traces', '/v1/metrics', '/envelope')
+_STATIC_DOS_SKIP_EXTS = (
+    '.ico', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.woff', '.woff2',
+    '.ttf', '.eot', '.css', '.js', '.mjs', '.css.map', '.js.map', '.mp4', '.webm', '.pdf',
+)
+
+
+def _extract_endpoint_identity(uri_str: str, host_hdr: str = ''):
+    """Normaliza una URI a (host_low, pure_path_low, display_label) para conteo por endpoint sin hardcodeo."""
+    raw = str(uri_str or '/').split('?', 1)[0].strip()
+    host = str(host_hdr or '').strip().lower()
+    pure_path = raw
+    if raw.startswith('[') and '] ' in raw:
+        bracket_host, rest = raw[1:].split('] ', 1)
+        if not host:
+            host = bracket_host.strip().lower()
+        pure_path = rest.strip()
+    if not pure_path.startswith('/'):
+        pure_path = '/' + pure_path
+    if len(pure_path) > 1:
+        pure_path = pure_path.rstrip('/')
+    pure_low = pure_path.lower()
+    display = f"[{host}] {pure_path}" if host else pure_path
+    return host, pure_low, display
+
+
+def _is_static_or_telemetry_path(pure_path_low: str, status_code: int) -> bool:
+    if pure_path_low in ('/favicon.ico', '/robots.txt', '/sitemap.xml', '/apple-touch-icon.png'):
+        return True
+    if pure_path_low.endswith(_STATIC_DOS_SKIP_EXTS):
+        return True
+    return False
+
+
+def _is_telemetry_accepted_endpoint(pure_path_low: str, status_code: int) -> bool:
+    return int(status_code or 0) in (202, 204) and pure_path_low.endswith(_TELEMETRY_INGEST_SUFFIXES)
+
+
+def _record_and_analyze_endpoint_global(endpoint_key: str, client_ip: str, status_code: int, now_mono: float, window_sec: int):
+    """
+    Registra una petición en la ventana móvil global por endpoint (multi-IP) en RAM y devuelve:
+    (total_reqs, distinct_ips_count, errors_5xx_count, top_ips_list[(ip, cnt)]).
+    """
+    cutoff = now_mono - max(5, int(window_sec or 15))
+    with _MEM_WINDOW_LOCK:
+        if len(_MEM_ENDPOINT_GLOBAL_WINDOW) > 3000:
+            stale = [k for k, dq in _MEM_ENDPOINT_GLOBAL_WINDOW.items() if not dq or dq[-1][0] < cutoff]
+            for k in stale[:1500]:
+                _MEM_ENDPOINT_GLOBAL_WINDOW.pop(k, None)
+        dq = _MEM_ENDPOINT_GLOBAL_WINDOW.get(endpoint_key)
+        if dq is None:
+            dq = deque()
+            _MEM_ENDPOINT_GLOBAL_WINDOW[endpoint_key] = dq
+        dq.append((now_mono, client_ip, int(status_code or 200)))
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+
+        total_reqs = len(dq)
+        ip_counts = {}
+        errors_5xx = 0
+        for _, ip_val, st_val in dq:
+            ip_counts[ip_val] = ip_counts.get(ip_val, 0) + 1
+            if 500 <= st_val <= 599:
+                errors_5xx += 1
+        top_ips = sorted(ip_counts.items(), key=lambda item: item[1], reverse=True)[:5]
+        return total_reqs, len(ip_counts), errors_5xx, top_ips
 
 
 def _is_standard_browser_ua(user_agent: str) -> bool:
@@ -172,12 +256,44 @@ def _calibrate_security_rules_once():
         return
     _RULES_CACHE['calibrated'] = True
     try:
+        # Garantizar automáticamente las reglas críticas Anti-DoS/DDoS por endpoint sin migraciones destructivas
+        SecurityRule.objects.get_or_create(
+            code='R-ENDPOINT-DOS-BURST',
+            defaults={
+                'name': 'Heurística Anti-DoS de Martilleo de Endpoint por IP (10s)',
+                'description': 'Detecta en segundos cuando una IP bombardea repetidamente la misma ruta dinámica (ej. /reset, /login, APIs) con ráfagas GET o POST',
+                'category': 'RATE_LIMIT',
+                'pattern_regex': '',
+                'threshold_count': 25,
+                'threshold_seconds': 10,
+                'risk_points': 90,
+                'is_active': True,
+            },
+        )
+        SecurityRule.objects.get_or_create(
+            code='R-DDOS-ENDPOINT-SURGE',
+            defaults={
+                'name': 'Heurística Anti-DDoS Multi-IP y Colapso 5xx por Endpoint (15s)',
+                'description': 'Detecta inundaciones distribuidas desde múltiples IPs o picos súbitos de errores 500/502/503/504 sobre una misma ruta dinámica',
+                'category': 'RATE_LIMIT',
+                'pattern_regex': '',
+                'threshold_count': 80,
+                'threshold_seconds': 15,
+                'risk_points': 95,
+                'is_active': True,
+            },
+        )
+
         for r in SecurityRule.objects.all():
             updated_fields = []
             if r.code == 'R-ENV-SCAN' and 'wp-login' not in (r.pattern_regex or ''):
                 r.pattern_regex = ENHANCED_ENV_SCAN_REGEX
                 updated_fields.append('pattern_regex')
-            if r.code in ('R-ENV-SCAN', 'R-SQLI-URL', 'R-PATH-TRAVERSAL', 'R-XSS-PAYLOAD', 'R-RCE-CMD', 'R-SSRF-METADATA', 'R-BAD-USER-AGENT', 'R-HTTP-FLOOD-DOS') and r.risk_points < 80:
+            if r.code in (
+                'R-ENV-SCAN', 'R-SQLI-URL', 'R-PATH-TRAVERSAL', 'R-XSS-PAYLOAD',
+                'R-RCE-CMD', 'R-SSRF-METADATA', 'R-BAD-USER-AGENT', 'R-HTTP-FLOOD-DOS',
+                'R-ENDPOINT-DOS-BURST', 'R-DDOS-ENDPOINT-SURGE',
+            ) and r.risk_points < 80:
                 r.risk_points = 80
                 updated_fields.append('risk_points')
             elif r.code == 'R-SCAN-404-BRUTE':
@@ -188,6 +304,9 @@ def _calibrate_security_rules_once():
                     r.risk_points = 80
                     updated_fields.append('risk_points')
             elif r.code == 'R-AUTH-BRUTE-401':
+                if 'reset' not in (r.pattern_regex or ''):
+                    r.pattern_regex = _ENHANCED_AUTH_BRUTE_REGEX
+                    updated_fields.append('pattern_regex')
                 if r.threshold_count < 15:
                     r.threshold_count = 15
                     updated_fields.append('threshold_count')
@@ -1309,11 +1428,23 @@ def _is_benign_app_sync(uri_str, status_code):
     return False
 
 
-def ensure_ban_candidate_for_ip(target_ip, reputation=None, last_event=None, reason_override='', is_cf=False, cf_node_ip='', country_name='', node_name=''):
+def ensure_ban_candidate_for_ip(
+    target_ip,
+    reputation=None,
+    last_event=None,
+    reason_override='',
+    is_cf=False,
+    cf_node_ip='',
+    country_name='',
+    node_name='',
+    urgent_escalation=False,
+):
     """
     Garantiza que toda IP atacante que dispare una amenaza en el SIEM tenga su correspondiente
     registro activo en Candidatos a Bloqueo (status='PENDING'), salvo que ya esté bloqueada
     activamente en ActiveBan o sea infraestructura protegida / Cloudflare Edge.
+    Si urgent_escalation=True (DoS/DDoS activo o RCE HTTP 200), re-notifica de inmediato a Telegram
+    incluso si ya existía un candidato PENDING previo sin revisar (respetando cooldown anti-spam de 120s).
     """
     ip_clean = str(target_ip or '').strip()
     if not ip_clean or is_cloudflare_ip(ip_clean) or is_own_infrastructure_ip(ip_clean):
@@ -1333,7 +1464,7 @@ def ensure_ban_candidate_for_ip(target_ip, reputation=None, last_event=None, rea
     if reputation.status == 'WHITELISTED':
         return None
 
-    eff_score = max(int(reputation.current_risk_score or 0), 80)
+    eff_score = max(int(reputation.current_risk_score or 0), 90 if urgent_escalation else 80)
     if reputation.current_risk_score < eff_score or reputation.status != 'PENDING_BAN':
         reputation.current_risk_score = eff_score
         reputation.status = 'PENDING_BAN'
@@ -1384,10 +1515,24 @@ def ensure_ban_candidate_for_ip(target_ip, reputation=None, last_event=None, rea
             update_f.append('trigger_event')
         if update_f:
             candidate.save(update_fields=update_f)
+
+        # Si el ataque escala a DoS/DDoS activo o RCE HTTP 200, re-alertar inmediatamente a Telegram
+        if urgent_escalation:
+            event_snap = last_event
+            transaction.on_commit(
+                lambda: send_telegram_candidate_alert(
+                    candidate=candidate,
+                    last_event=event_snap,
+                    is_cf=is_cf,
+                    cf_node_ip=cf_node_ip,
+                    country_name=country_name,
+                    node_name=node_name,
+                    force_escalation=True,
+                )
+            )
     else:
         # Enviar la alerta a Telegram SOLO después de confirmar el COMMIT en PostgreSQL
         # (evita alertas fantasma o duplicadas si un lote atómico hace rollback y reintenta)
-        cand_id_snap = candidate.id
         event_snap = last_event
         transaction.on_commit(
             lambda: send_telegram_candidate_alert(
@@ -1397,6 +1542,7 @@ def ensure_ban_candidate_for_ip(target_ip, reputation=None, last_event=None, rea
                 cf_node_ip=cf_node_ip,
                 country_name=country_name,
                 node_name=node_name,
+                force_escalation=urgent_escalation,
             )
         )
     return candidate
@@ -1474,11 +1620,27 @@ _REAL_XSS_BYPASS_GUARD_RX = re.compile(
 )
 
 
-def _sanitize_body_for_signature_scan(uri, method, status_code, body_snippet):
+_INTERNAL_ALERT_JSON_MARKERS = (
+    '"type_title"',
+    '"errors"',
+    '"subject"',
+    '"detail"',
+    'INJECTION_DETECTED',
+    'REQUEST_BLOCKED',
+    '"event_type"',
+    '"security_event"',
+    '"incident"',
+)
+
+
+def _sanitize_body_for_signature_scan(uri, method, status_code, body_snippet, is_local_ip=False):
     """
-    Filtra únicamente cuerpos serializados de protocolos estándar de telemetría/logs (GELF v1.1,
-    OTLP, Sentry) aceptados con 200/202/204 y el bloque <script> oficial de páginas de error de
-    Cloudflare, evitando falsos positivos sin afectar la inspección de URI, query, headers o ataques reales.
+    Filtra únicamente:
+    1. Protocolos estándar de telemetría/logs (GELF v1.1, OTLP, Sentry) aceptados con 200/202/204.
+    2. Reportes internos JSON de alertas/incidentes enviados por servidores LAN privados (RFC1918)
+       con HTTP 200/202/204 (evita falsos positivos cuando un backend reporta el payload de un ataque).
+    3. El bloque <script> oficial de páginas de error de Cloudflare.
+    Jamás debilita la inspección de tráfico externo ni de URI/query/headers.
     """
     if not body_snippet:
         return ''
@@ -1488,15 +1650,23 @@ def _sanitize_body_for_signature_scan(uri, method, status_code, body_snippet):
         pure_path = pure_path.split(']', 1)[1].strip()
     path_low = pure_path.rstrip('/').lower()
     body_stripped = body_snippet.lstrip()
+    method_up = str(method or '').upper()
+    st_code = int(status_code or 0)
 
     # 1. Protocolos universales de ingestión de logs / telemetría (GELF v1.1, OTLP, Sentry Envelope)
-    if str(method or '').upper() == 'POST' and int(status_code or 0) in (200, 202, 204):
+    if method_up == 'POST' and st_code in (200, 202, 204):
         if path_low.endswith('/gelf') and body_stripped.startswith('{') and '"version"' in body_stripped[:120] and '"short_message"' in body_stripped[:400]:
             return ''
         if path_low.endswith(('/v1/logs', '/v1/traces', '/v1/metrics', '/envelope')) and body_stripped.startswith('{'):
             return ''
 
-    # 2. Bloque <script> estándar de desafío JS inyectado por Cloudflare en páginas 5xx capturadas en logs
+        # 2. Reporte JSON interno de alerta de seguridad/error enviado por un servidor LAN propio (cero hardcodeo de rutas)
+        if is_local_ip and body_stripped.startswith('{'):
+            marker_hits = sum(1 for mk in _INTERNAL_ALERT_JSON_MARKERS if mk in body_stripped[:1200])
+            if marker_hits >= 3:
+                return ''
+
+    # 3. Bloque <script> estándar de desafío JS inyectado por Cloudflare en páginas 5xx capturadas en logs
     if 'window.__CF$cv$params=' in body_snippet and '/cdn-cgi/challenge-platform/scripts/jsd/main.js' in body_snippet:
         if not _REAL_XSS_BYPASS_GUARD_RX.search(body_snippet):
             return _CF_CHALLENGE_SCRIPT_RX.sub(' ', body_snippet)
@@ -1504,14 +1674,12 @@ def _sanitize_body_for_signature_scan(uri, method, status_code, body_snippet):
     return body_snippet
 
 
-def process_incoming_log(data, node=None, defer_node_update=False):
+def _prepare_incoming_log(data, node=None):
     """
-    Procesa, normaliza, enriquece e inspecciona cada petición recibida de Nginx.
-    Evalúa, puntúa y genera candidatos a bloqueo SIEMPRE sobre la IP del cliente real
-    (sin importar si se conecta a través de un nodo Cloudflare, desde la LAN o de forma directa),
-    garantizando inmunidad absoluta a las IPs de Cloudflare y a la IP Pública WAN propia de la infraestructura.
+    Normaliza, resuelve IP real vs Cloudflare y geolocaliza offline en RAM una petición entrante.
+    Devuelve (TrafficLog_sin_guardar, ctx_dict) o None si la petición debe omitirse.
     """
-    raw_conn_ip = data.get('client_ip', '').strip()
+    raw_conn_ip = str(data.get('client_ip', '') or '').strip()
     if not raw_conn_ip:
         return None
 
@@ -1525,7 +1693,6 @@ def process_incoming_log(data, node=None, defer_node_update=False):
     ua_low = ua_val.lower()
 
     # Descartar únicamente sondas internas de salud o handshakes TLS de Cloudflare sin IP de cliente real.
-    # Las peticiones HTTP reales SIEMPRE se registran e inspeccionan (protegiendo siempre la IP de Cloudflare contra bloqueos).
     is_cf_health_probe = (
         http_method_val == 'HTTPS'
         or 'cloudflare-traffic-manager' in ua_low
@@ -1536,9 +1703,7 @@ def process_incoming_log(data, node=None, defer_node_update=False):
     if is_cf and not real_client_ip and is_cf_health_probe:
         return None
 
-    # La IP real del cliente que realiza la petición (detrás de Cloudflare, por LAN local, o directo a IP pública):
     target_client_ip = real_client_ip if real_client_ip else raw_conn_ip
-
     cf_country_hdr = ip_meta.get('cf_country', '')
     geo = resolve_geoip(target_client_ip, cf_country=cf_country_hdr, allow_network=False)
 
@@ -1565,25 +1730,60 @@ def process_incoming_log(data, node=None, defer_node_update=False):
     if cf_country_hdr:
         incoming_headers['cf_country'] = cf_country_hdr
 
-    # 1. Guardar log normalizado con la IP del cliente real para indexación y búsqueda
-    log = TrafficLog.objects.create(
+    log = TrafficLog(
         node=node,
         client_ip=target_client_ip,
-        http_method=data.get('http_method', 'GET').upper(),
-        uri=data.get('uri', '/'),
-        query_params=data.get('query_params', ''),
-        status_code=int(data.get('status_code', 200)),
-        bytes_sent=int(data.get('bytes_sent', 0)),
-        latency_ms=float(data.get('latency_ms', 0.0)),
-        user_agent=data.get('user_agent', ''),
-        referer=data.get('referer', ''),
+        http_method=http_method_val[:10],
+        uri=str(data.get('uri', '/') or '/'),
+        query_params=str(data.get('query_params', '') or ''),
+        status_code=int(data.get('status_code', 200) or 200),
+        bytes_sent=int(data.get('bytes_sent', 0) or 0),
+        latency_ms=float(data.get('latency_ms', 0.0) or 0.0),
+        user_agent=ua_val,
+        referer=str(data.get('referer', '') or ''),
         country_code=geo['country_code'],
         country_name=geo['country_name'],
         city=geo['city'],
         latitude=geo['latitude'],
         longitude=geo['longitude'],
-        raw_headers=incoming_headers
+        raw_headers=incoming_headers,
     )
+    ctx = {
+        'data': data,
+        'node': node,
+        'ip_meta': ip_meta,
+        'is_cf': is_cf,
+        'cf_node_ip': cf_node_ip,
+        'real_client_ip': real_client_ip,
+        'target_client_ip': target_client_ip,
+        'cf_country_hdr': cf_country_hdr,
+        'geo': geo,
+        'incoming_headers': incoming_headers,
+        'is_local': is_local,
+        'is_own_pub': is_own_pub,
+        'is_direct': is_direct,
+    }
+    return log, ctx
+
+
+def _evaluate_persisted_log(log, ctx, defer_node_update=False):
+    """
+    Ejecuta el motor de detección en tiempo real (firmas, heurísticas DoS/DDoS en ventana corta,
+    RCE en HTTP 200, escalamiento urgente a Telegram y broadcast SOC) sobre un TrafficLog ya persistido.
+    """
+    data = ctx['data']
+    node = ctx['node']
+    ip_meta = ctx['ip_meta']
+    is_cf = ctx['is_cf']
+    cf_node_ip = ctx['cf_node_ip']
+    real_client_ip = ctx['real_client_ip']
+    target_client_ip = ctx['target_client_ip']
+    cf_country_hdr = ctx['cf_country_hdr']
+    geo = ctx['geo']
+    incoming_headers = ctx['incoming_headers']
+    is_local = ctx['is_local']
+    is_own_pub = ctx['is_own_pub']
+    is_direct = ctx['is_direct']
 
     if node:
         record_node_traffic(node.id, 1)
@@ -1629,28 +1829,32 @@ def process_incoming_log(data, node=None, defer_node_update=False):
         broadcast_to_soc(log, is_threat=False, reputation=reputation)
         return log
 
-    # Si la petición viene a través de Cloudflare pero sin cabecera de cliente final,
-    # omitimos únicamente heurísticas de volumen/frecuencia (para no penalizar un nodo compartido de Cloudflare),
-    # pero SÍ evaluamos todas las firmas de ataque (SQLi, XSS, RCE, LFI, XXE, SSTI, escáneres) para alertas 100% exactas.
     skip_freq_heuristics = bool(is_cf and not real_client_ip)
-
     is_benign_sync = _is_benign_app_sync(log.uri, log.status_code)
 
     # 3. Motor Universal de Detección Heurística y Reglas (con caché en RAM y anti-saturación)
     now = timezone.now()
+    now_mono = time.monotonic()
     active_rules = get_cached_active_rules()
 
-    # Normalizar y decodificar URL/Query/User-Agent/Referer/Host/Body para detectar ataques en GET, POST, PUT, PATCH y headers
     raw_body_snippet = str(incoming_headers.get('body_snippet') or '')
-    body_for_scan = _sanitize_body_for_signature_scan(log.uri, log.http_method, log.status_code, raw_body_snippet)
+    body_for_scan = _sanitize_body_for_signature_scan(
+        log.uri, log.http_method, log.status_code, raw_body_snippet, is_local_ip=is_local
+    )
     host_hdr_val = str(incoming_headers.get('host') or incoming_headers.get('Host') or '')
     raw_combined = f"{log.uri} {log.query_params} {log.user_agent} {log.referer} {host_hdr_val} {body_for_scan}"
     full_target_string = normalize_inspection_payload(raw_combined)
     normalized_uri = normalize_inspection_payload(f"{log.uri} {log.query_params}")
+    ep_host, ep_pure_low, ep_display = _extract_endpoint_identity(log.uri, host_hdr_val)
+    ep_key = f"{ep_host}|{ep_pure_low}"
+    is_static_ep = _is_static_or_telemetry_path(ep_pure_low, log.status_code)
+    is_telemetry_ep = _is_telemetry_accepted_endpoint(ep_pure_low, log.status_code)
 
     risk_to_add = 0
     triggered_events = []
     matched_any_rule = False
+    urgent_escalation = False
+    ddos_extra_attackers = []
 
     base_req_details = {
         'log_id': log.id,
@@ -1700,14 +1904,11 @@ def process_incoming_log(data, node=None, defer_node_update=False):
                     triggered_events.append(event)
                     risk_to_add += max(rule.risk_points, 80)
 
-        # A. Reglas de Fuerza Bruta de Autenticación (401/403 repetidos >= umbral en RAM, cero SELECT en PostgreSQL)
+        # A. Reglas de Fuerza Bruta de Autenticación / Recuperación (401/403/429 repetidos >= umbral en RAM)
         elif rule.code == 'R-AUTH-BRUTE-401':
-            pure_path = str(log.uri or '')
-            if pure_path.startswith('[') and '] ' in pure_path:
-                pure_path = pure_path.split('] ', 1)[1]
-            if not skip_freq_heuristics and log.status_code in (401, 403) and (not compiled_rx or compiled_rx.search(pure_path)):
+            if not skip_freq_heuristics and log.status_code in (401, 403, 429) and (not compiled_rx or compiled_rx.search(ep_pure_low)):
                 recent_auth_fails = _record_and_count_window(
-                    _MEM_AUTH_FAIL_WINDOW, target_client_ip, time.monotonic(), rule.threshold_seconds
+                    _MEM_AUTH_FAIL_WINDOW, target_client_ip, now_mono, rule.threshold_seconds
                 )
                 if recent_auth_fails >= max(1, rule.threshold_count):
                     matched_any_rule = True
@@ -1723,11 +1924,11 @@ def process_incoming_log(data, node=None, defer_node_update=False):
                         triggered_events.append(event)
                         risk_to_add += max(rule.risk_points, 80)
 
-        # B. Detección Heurística de Enumeración de Directorios (rutas 404 DISTINTAS >= umbral en RAM, cero SELECT en PostgreSQL)
+        # B. Detección Heurística de Enumeración de Directorios (rutas 404 DISTINTAS >= umbral en RAM)
         elif rule.code == 'R-SCAN-404-BRUTE' or (not rule.pattern_regex and rule.category == 'SCANNER'):
             if not skip_freq_heuristics and log.status_code == 404 and log.http_method != 'PROPFIND' and not is_benign_sync:
                 distinct_404_count = _record_and_count_window(
-                    _MEM_404_WINDOW, target_client_ip, time.monotonic(), rule.threshold_seconds, value=log.uri
+                    _MEM_404_WINDOW, target_client_ip, now_mono, rule.threshold_seconds, value=log.uri
                 )
                 if distinct_404_count >= max(1, rule.threshold_count):
                     matched_any_rule = True
@@ -1743,50 +1944,238 @@ def process_incoming_log(data, node=None, defer_node_update=False):
                         triggered_events.append(event)
                         risk_to_add += max(rule.risk_points, 80)
 
-        # C. Detección Heurística de Ráfaga / Flood DoS por IP (en RAM, cero SELECT COUNT(*) por petición)
+        # C1. Detección Rápida de Martilleo DoS contra un Mismo Endpoint Dinámico por IP (ventana corta 10s)
+        elif rule.code == 'R-ENDPOINT-DOS-BURST':
+            if (
+                not skip_freq_heuristics
+                and not is_benign_sync
+                and not is_static_ep
+                and log.status_code != 304
+                and log.http_method != 'OPTIONS'
+            ):
+                ep_win = max(5, min(60, int(rule.threshold_seconds or 10)))
+                ip_ep_key = f"{target_client_ip}|{ep_key}"
+                ep_hits = _record_and_count_window(_MEM_ENDPOINT_IP_WINDOW, ip_ep_key, now_mono, ep_win)
+                is_write_method = log.http_method in ('POST', 'PUT', 'PATCH', 'DELETE')
+                ep_writes = (
+                    _record_and_count_window(_MEM_ENDPOINT_WRITE_WINDOW, ip_ep_key, now_mono, ep_win)
+                    if is_write_method
+                    else 0
+                )
+
+                base_thr = max(10, int(rule.threshold_count or 25))
+                write_thr = max(8, base_thr // 2)
+                if is_telemetry_ep:
+                    base_thr = max(base_thr, 60)
+                    write_thr = max(write_thr, 45)
+
+                hit_by_write = is_write_method and ep_writes >= write_thr
+                hit_by_total = ep_hits >= base_thr
+                if hit_by_write or hit_by_total:
+                    matched_any_rule = True
+                    urgent_escalation = True
+                    if not _is_in_event_cooldown(ip_ep_key, rule.code, cooldown_sec=6.0):
+                        if hit_by_write:
+                            dos_msg = f"Martilleo DoS {log.http_method} sobre endpoint: {ep_writes} reqs en {ep_win}s → {ep_display}"
+                        else:
+                            dos_msg = f"Martilleo DoS sobre endpoint: {ep_hits} reqs en {ep_win}s → {ep_display}"
+                        event = SecurityEvent.objects.create(
+                            node=node,
+                            rule=rule,
+                            client_ip=target_client_ip,
+                            severity='CRITICAL',
+                            matched_payload=dos_msg,
+                            details={
+                                **base_req_details,
+                                'endpoint': ep_display,
+                                'endpoint_hits': ep_hits,
+                                'endpoint_writes': ep_writes,
+                                'window_seconds': ep_win,
+                            },
+                        )
+                        triggered_events.append(event)
+                        risk_to_add += max(rule.risk_points, 90)
+                        # Alerta inmediata de emergencia DoS en Telegram (cooldown 60s por IP+endpoint)
+                        if not _is_in_event_cooldown(f"tg:{ip_ep_key}", 'TG-ENDPOINT-DOS', cooldown_sec=60.0):
+                            rps_est = round(max(ep_hits, ep_writes) / float(ep_win), 1)
+                            node_lbl = node.name if node else 'Direct'
+                            transaction.on_commit(
+                                lambda ep_d=ep_display, ip_s=target_client_ip, n_l=node_lbl, h_c=ep_hits, w_c=ep_writes, win_s=ep_win, r_e=rps_est, st=log.status_code, m_s=log.http_method: send_telegram_alert(
+                                    title="🔥 ATAQUE DoS ACTIVO SOBRE ENDPOINT",
+                                    message=(
+                                        f"Objetivo: {ep_d}\n"
+                                        f"IP Atacante: {ip_s} ({geo.get('country_name', 'Desconocido')})\n"
+                                        f"Proxy: {n_l} · Método: {m_s} · HTTP {st}\n"
+                                        f"Volumen: {h_c} reqs ({w_c} escrituras) en {win_s}s (~{r_e} req/s)\n"
+                                        f"Acción: Revisa el candidato prioritario o ejecuta /pendientes para bloquear en 1 clic."
+                                    ),
+                                    severity='CRITICAL',
+                                    event_type='dos_attack',
+                                )
+                            )
+
+        # C2. Detección de DDoS Multi-IP y Colapso 5xx por Endpoint (ventana 15s)
+        elif rule.code == 'R-DDOS-ENDPOINT-SURGE':
+            if (
+                not is_benign_sync
+                and not is_static_ep
+                and log.status_code != 304
+                and log.http_method != 'OPTIONS'
+            ):
+                g_win = max(10, min(60, int(rule.threshold_seconds or 15)))
+                g_total, g_distinct_ips, g_5xx, g_top_ips = _record_and_analyze_endpoint_global(
+                    ep_key, target_client_ip, log.status_code, now_mono, g_win
+                )
+                g_thr = max(40, int(rule.threshold_count or 80))
+                if is_telemetry_ep:
+                    g_thr = max(g_thr, 250)
+                avg_per_ip = (g_total / float(g_distinct_ips)) if g_distinct_ips > 0 else 0.0
+                is_ddos_surge = (
+                    g_distinct_ips >= 3
+                    and g_total >= g_thr
+                    and (avg_per_ip >= 4.0 or g_total >= (g_thr * 2))
+                )
+                is_5xx_collapse = g_5xx >= 25
+
+                if is_ddos_surge or is_5xx_collapse:
+                    matched_any_rule = True
+                    urgent_escalation = True
+                    if not _is_in_event_cooldown(ep_key, rule.code, cooldown_sec=60.0):
+                        cause_lbl = (
+                            f"Colapso 5xx ({g_5xx} errores 5xx / {g_total} reqs en {g_win}s)"
+                            if is_5xx_collapse and not is_ddos_surge
+                            else f"DDoS Multi-IP ({g_total} reqs desde {g_distinct_ips} IPs, {g_5xx} errores 5xx en {g_win}s)"
+                        )
+                        top_summary = ", ".join(f"{ip_x} ({cnt_x})" for ip_x, cnt_x in g_top_ips)
+                        event = SecurityEvent.objects.create(
+                            node=node,
+                            rule=rule,
+                            client_ip=target_client_ip,
+                            severity='CRITICAL',
+                            matched_payload=f"{cause_lbl} → {ep_display} | Top IPs: {top_summary}",
+                            details={
+                                **base_req_details,
+                                'endpoint': ep_display,
+                                'total_requests': g_total,
+                                'distinct_ips': g_distinct_ips,
+                                'errors_5xx': g_5xx,
+                                'window_seconds': g_win,
+                                'top_attackers': [{'ip': ip_x, 'count': cnt_x} for ip_x, cnt_x in g_top_ips],
+                            },
+                        )
+                        triggered_events.append(event)
+                        risk_to_add += max(rule.risk_points, 95)
+
+                        # Escalar también a las Top 3 IPs externas agresoras del endpoint
+                        for ip_x, cnt_x in g_top_ips[:3]:
+                            if cnt_x >= 5 and ip_x != target_client_ip and not is_cloudflare_ip(ip_x) and not is_own_infrastructure_ip(ip_x):
+                                ddos_extra_attackers.append((ip_x, cnt_x, event))
+
+                        rps_global = round(g_total / float(g_win), 1)
+                        node_lbl = node.name if node else 'Direct'
+                        top_lines = "\n".join(f" • {ip_x}: {cnt_x} reqs" for ip_x, cnt_x in g_top_ips)
+                        transaction.on_commit(
+                            lambda ep_d=ep_display, c_l=cause_lbl, n_l=node_lbl, r_g=rps_global, t_l=top_lines: send_telegram_alert(
+                                title="🚨 EMERGENCIA DDoS / SATURACIÓN DE ENDPOINT",
+                                message=(
+                                    f"Endpoint bajo ataque: {ep_d}\n"
+                                    f"Proxy: {n_l} · Tasa estimada: ~{r_g} req/s\n"
+                                    f"Diagnóstico: {c_l}\n"
+                                    f"Top IPs atacantes:\n{t_l}\n"
+                                    f"Acción: Usa /pendientes en Telegram para bloquear de inmediato."
+                                ),
+                                severity='CRITICAL',
+                                event_type='dos_attack',
+                            )
+                        )
+
+        # C3. Detección Heurística de Ráfaga / Flood DoS Global por IP (ventana 60s + ráfaga rápida 10s)
         elif not rule.pattern_regex and rule.category == 'RATE_LIMIT':
             if not skip_freq_heuristics and not is_benign_sync and log.status_code != 304:
                 recent_req_count = _record_and_count_window(
-                    _MEM_REQ_WINDOW, target_client_ip, time.monotonic(), rule.threshold_seconds
+                    _MEM_REQ_WINDOW, target_client_ip, now_mono, rule.threshold_seconds
                 )
-                if recent_req_count >= rule.threshold_count and not _is_in_event_cooldown(target_client_ip, rule.code, cooldown_sec=4.0):
+                burst_10s_count = _record_and_count_window(
+                    _MEM_REQ_BURST_10S, target_client_ip, now_mono, 10
+                )
+                burst_10s_thr = max(60, int(rule.threshold_count or 300) // 4)
+                hit_burst = burst_10s_count >= burst_10s_thr
+                hit_minute = recent_req_count >= rule.threshold_count
+                if (hit_burst or hit_minute) and not _is_in_event_cooldown(target_client_ip, rule.code, cooldown_sec=4.0):
                     matched_any_rule = True
+                    urgent_escalation = True
+                    flood_payload = (
+                        f"Ráfaga DoS rápida: {burst_10s_count} reqs en 10s ({recent_req_count} en {rule.threshold_seconds}s)"
+                        if hit_burst
+                        else f"Ráfaga DoS: {recent_req_count} reqs en {rule.threshold_seconds}s"
+                    )
                     event = SecurityEvent.objects.create(
                         node=node,
                         rule=rule,
                         client_ip=target_client_ip,
-                        severity='CRITICAL' if rule.risk_points >= 60 else 'HIGH',
-                        matched_payload=f"Ráfaga DoS: {recent_req_count} reqs en {rule.threshold_seconds}s",
-                        details={**base_req_details, 'request_count': recent_req_count, 'window_seconds': rule.threshold_seconds}
+                        severity='CRITICAL',
+                        matched_payload=flood_payload,
+                        details={
+                            **base_req_details,
+                            'request_count': recent_req_count,
+                            'burst_10s_count': burst_10s_count,
+                            'window_seconds': rule.threshold_seconds,
+                        },
                     )
                     triggered_events.append(event)
-                    risk_to_add += max(rule.risk_points, 80)
+                    risk_to_add += max(rule.risk_points, 90)
 
-        # D0. Detección universal de sondeo de extensiones peligrosas / webshells (.php, .aspx, .jsp, .cgi, .zip...)
-        # - IPs públicas, peticiones sin User-Agent, herramientas/scanners o nombres de webshell/exploit conocidos: disparan al 1er intento.
-        # - IPs privadas LAN (RFC1918) con navegador humano real y HTTP 403/404/405 aislado (ej. enlace/marcador viejo roto):
-        #   exigen >= 4 rutas distintas con extensión peligrosa en 60s para evitar falsos positivos internos sin cegar escaneos en LAN.
+        # D0. Detección universal de extensiones peligrosas / webshells / sondas RCE
+        # - Extensiones RCE alternativas (.phtml, .phar, .pht, .php5...) o rutas de sonda/webshell (rce_probe, webshell, c99...):
+        #   disparan CRITICAL INMEDIATO INCLUSO CON HTTP 200 (indicador de archivo subido / posible compromiso).
+        # - Extensiones comunes (.php, .aspx, .jsp, .zip...) en 403/404/405 o sin UA: disparan al 1er intento para IPs públicas
+        #   y exigen >= 4 rutas distintas en 60s para navegadores reales de LAN interna.
         elif rule.code == 'R-DANGEROUS-EXT-PROBE' and compiled_rx:
-            pure_path_ext = str(log.uri or '').split('?', 1)[0].strip()
-            if pure_path_ext.startswith('[') and ']' in pure_path_ext:
-                pure_path_ext = pure_path_ext.split(']', 1)[1].strip()
+            pure_path_ext = ep_pure_low
             has_empty_ua = not bool((log.user_agent or '').strip())
             ext_rx_match = compiled_rx.search(pure_path_ext)
-            if (log.status_code in (403, 404, 405) or has_empty_ua) and ext_rx_match:
+            is_always_rce_ext = bool(_ALWAYS_DANGEROUS_RCE_EXT_RX.search(pure_path_ext))
+            is_high_conf_webshell = bool(_HIGH_CONFIDENCE_WEBSHELL_RX.search(pure_path_ext))
+
+            if is_always_rce_ext or is_high_conf_webshell:
+                matched_any_rule = True
+                if log.status_code == 200:
+                    urgent_escalation = True
+                if not _is_in_event_cooldown(target_client_ip, f"{rule.code}:RCE", cooldown_sec=2.0):
+                    if log.status_code == 200:
+                        payload_msg = f"⚠️ POSIBLE COMPROMISO / WEBSHELL RCE ACTIVO (HTTP 200): {pure_path_ext}"
+                    else:
+                        payload_msg = f"Sonda RCE / Webshell de alta confianza (HTTP {log.status_code}): {pure_path_ext}"
+                    event = SecurityEvent.objects.create(
+                        node=node,
+                        rule=rule,
+                        client_ip=target_client_ip,
+                        severity='CRITICAL',
+                        matched_payload=payload_msg,
+                        details={
+                            **base_req_details,
+                            'uri': log.uri,
+                            'query': log.query_params,
+                            'agent': log.user_agent,
+                            'rce_active_200': (log.status_code == 200),
+                        },
+                    )
+                    triggered_events.append(event)
+                    risk_to_add += 95
+            elif (log.status_code in (403, 404, 405) or has_empty_ua) and ext_rx_match:
                 is_lan_client = is_private_local_ip(target_client_ip)
                 is_browser_ua = _is_standard_browser_ua(log.user_agent)
-                is_high_conf_webshell = bool(_HIGH_CONFIDENCE_WEBSHELL_RX.search(pure_path_ext))
 
                 should_fire_ext_probe = True
                 lan_probe_count = 1
-                if is_lan_client and not has_empty_ua and is_browser_ua and not is_high_conf_webshell:
+                if is_lan_client and not has_empty_ua and is_browser_ua:
                     lan_window = max(60, int(rule.threshold_seconds or 60))
                     lan_probe_count = _record_and_count_window(
                         _MEM_EXT_PROBE_WINDOW,
                         target_client_ip,
-                        time.monotonic(),
+                        now_mono,
                         lan_window,
-                        value=pure_path_ext.lower(),
+                        value=pure_path_ext,
                     )
                     should_fire_ext_probe = (lan_probe_count >= 4)
 
@@ -1795,7 +2184,7 @@ def process_incoming_log(data, node=None, defer_node_update=False):
                     if not _is_in_event_cooldown(target_client_ip, rule.code, cooldown_sec=2.0):
                         ext_match = ext_rx_match.group(0)
                         reason_tag = "sin User-Agent" if has_empty_ua else f"HTTP {log.status_code}"
-                        if is_lan_client and is_browser_ua and not is_high_conf_webshell:
+                        if is_lan_client and is_browser_ua:
                             payload_msg = f"Sondeo LAN de extensiones peligrosas ({lan_probe_count} rutas distintas, último {ext_match} {reason_tag}): {pure_path_ext}"
                         else:
                             payload_msg = f"Extensión peligrosa ({ext_match}, {reason_tag}): {pure_path_ext}"
@@ -1855,7 +2244,7 @@ def process_incoming_log(data, node=None, defer_node_update=False):
                         triggered_events.append(event)
                         risk_to_add += max(rule.risk_points, 80)
 
-    # 4. Actualizar puntaje de riesgo de la IP DEL CLIENTE y garantizar Candidato a Bloqueo (solo para ataques reales confirmados; nunca banear Cloudflare Edge)
+    # 4. Actualizar puntaje de riesgo de la IP DEL CLIENTE y garantizar Candidato a Bloqueo (nunca banear Cloudflare Edge)
     if (risk_to_add > 0 or matched_any_rule or len(triggered_events) > 0) and not is_cloudflare_ip(target_client_ip):
         if reputation is None:
             reputation, _ = IpReputation.objects.get_or_create(
@@ -1872,6 +2261,8 @@ def process_incoming_log(data, node=None, defer_node_update=False):
         _REP_MEM_CACHE[target_client_ip] = (reputation.status, time.monotonic())
 
         last_event = triggered_events[0] if triggered_events else SecurityEvent.objects.filter(client_ip=target_client_ip).order_by('-created_at').first()
+        if last_event and last_event.rule and last_event.rule.code in _DOS_ESCALATION_RULE_CODES:
+            urgent_escalation = True
         ensure_ban_candidate_for_ip(
             target_ip=target_client_ip,
             reputation=reputation,
@@ -1880,11 +2271,25 @@ def process_incoming_log(data, node=None, defer_node_update=False):
             cf_node_ip=cf_node_ip,
             country_name=geo.get('country_name', ''),
             node_name=node.name if node else 'Direct',
+            urgent_escalation=urgent_escalation,
         )
 
-    # 6. Emitir evento en vivo por WebSockets al SOC:
-    # Marcar is_threat=True ÚNICAMENTE cuando ESTA petición individual disparó una regla de seguridad real
-    # (sin contaminar peticiones legítimas posteriores de la misma IP).
+    # 4b. Escalar también a las Top IPs agresoras adicionales en ataques DDoS distribuidos
+    for extra_ip, extra_cnt, ddos_ev in ddos_extra_attackers:
+        try:
+            extra_geo = resolve_geoip(extra_ip, allow_network=False)
+            ensure_ban_candidate_for_ip(
+                target_ip=extra_ip,
+                last_event=ddos_ev,
+                reason_override=f"Participante activo en ataque DDoS sobre {ep_display} ({extra_cnt} reqs en ventana reciente).",
+                country_name=extra_geo.get('country_name', ''),
+                node_name=node.name if node else 'Direct',
+                urgent_escalation=True,
+            )
+        except Exception:
+            pass
+
+    # 6. Emitir evento en vivo por WebSockets al SOC
     is_threat = bool(len(triggered_events) > 0 or matched_any_rule)
     if is_threat:
         incoming_headers['is_threat'] = True
@@ -1893,6 +2298,49 @@ def process_incoming_log(data, node=None, defer_node_update=False):
     broadcast_to_soc(log, is_threat=is_threat, reputation=reputation, events=triggered_events)
 
     return log
+
+
+def process_incoming_log(data, node=None, defer_node_update=False):
+    """
+    Procesa, normaliza, enriquece e inspecciona una petición HTTP individual.
+    """
+    prepared = _prepare_incoming_log(data, node=node)
+    if not prepared:
+        return None
+    log, ctx = prepared
+    log.save()
+    return _evaluate_persisted_log(log, ctx, defer_node_update=defer_node_update)
+
+
+def process_incoming_logs_batch(resolved_items):
+    """
+    Ingesta de alto rendimiento por lote:
+    - Inserta todos los TrafficLog del lote en 1 solo bulk_create() en PostgreSQL (10x-20x más rápido).
+    - Evalúa inmediatamente en RAM las heurísticas DoS/DDoS, firmas y alertas Telegram sin acumular atraso FIFO.
+    Devuelve (processed_count, touched_counts_by_node_id).
+    """
+    prepared_pairs = []
+    for item, target_node in resolved_items:
+        prep = _prepare_incoming_log(item, node=target_node)
+        if prep:
+            prepared_pairs.append(prep)
+
+    if not prepared_pairs:
+        return 0, {}
+
+    logs_to_insert = [pair[0] for pair in prepared_pairs]
+    TrafficLog.objects.bulk_create(logs_to_insert, batch_size=200)
+
+    processed_count = 0
+    touched_counts = {}
+    for log_obj, ctx in prepared_pairs:
+        _evaluate_persisted_log(log_obj, ctx, defer_node_update=True)
+        n_obj = ctx['node']
+        if n_obj:
+            touched_counts[n_obj.id] = touched_counts.get(n_obj.id, 0) + 1
+        processed_count += 1
+
+    return processed_count, touched_counts
 
 
 def broadcast_to_soc(log, is_threat=False, reputation=None, events=None):

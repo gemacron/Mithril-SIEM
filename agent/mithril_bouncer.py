@@ -924,29 +924,45 @@ def kernel_network_mirror_worker():
     pending_http = {}  # (src_ip, src_port, dst_ip, dst_port) -> dict
     recent_client_activity = {}  # client_ip -> timestamp
     last_flush = time.time()
+    req_seq_counter = 0
+
+    def emit_pending_item(req_item, status_code=200, bytes_sent=0, latency=0.0):
+        event_json = json.dumps({
+            "node_api_key": NODE_API_KEY,
+            "node_ips": _LOCAL_NODE_IPS,
+            "req_seq": req_item.get("req_seq", 0),
+            "src_port": req_item.get("src_port", 0),
+            "client_ip": req_item["client_ip"],
+            "real_client_ip": req_item.get("real_client_ip", ""),
+            "cloudflare_ip": req_item.get("cloudflare_ip", ""),
+            "http_method": req_item["http_method"],
+            "uri": req_item["uri"],
+            "query_params": req_item["query_params"],
+            "status_code": status_code,
+            "bytes_sent": bytes_sent,
+            "latency_ms": round(max(0.0, latency), 4),
+            "user_agent": req_item["user_agent"],
+            "referer": req_item["referer"],
+            "headers": req_item.get("headers", {}),
+        })
+        msg = f"<190>nginx: {event_json}".encode("utf-8", errors="ignore")
+        udp_sock.sendto(msg[:60000], (target_host, SYSLOG_PORT))
 
     def flush_expired_pending(now_ts):
         for k, req_item in list(pending_http.items()):
             if now_ts - req_item["ts"] >= 0.8:
                 pending_http.pop(k, None)
-                event_json = json.dumps({
-                    "node_api_key": NODE_API_KEY,
-                    "node_ips": _LOCAL_NODE_IPS,
-                    "client_ip": req_item["client_ip"],
-                    "real_client_ip": req_item.get("real_client_ip", ""),
-                    "cloudflare_ip": req_item.get("cloudflare_ip", ""),
-                    "http_method": req_item["http_method"],
-                    "uri": req_item["uri"],
-                    "query_params": req_item["query_params"],
-                    "status_code": 200,
-                    "bytes_sent": 0,
-                    "latency_ms": round(max(0.0, now_ts - req_item["ts"]), 4),
-                    "user_agent": req_item["user_agent"],
-                    "referer": req_item["referer"],
-                    "headers": req_item.get("headers", {}),
-                })
-                msg = f"<190>nginx: {event_json}".encode("utf-8", errors="ignore")
-                udp_sock.sendto(msg[:60000], (target_host, SYSLOG_PORT))
+                hdrs = req_item.get("headers")
+                if isinstance(hdrs, dict):
+                    hdrs["backend_slow"] = True
+                emit_pending_item(req_item, status_code=200, bytes_sent=0, latency=now_ts - req_item["ts"])
+        if len(pending_http) > 10000:
+            # Protección anti-OOM bajo ataques DoS extremos: despachar los más antiguos inmediatamente
+            oldest_keys = sorted(pending_http.keys(), key=lambda x: pending_http[x]["ts"])[:2500]
+            for ok_k in oldest_keys:
+                old_item = pending_http.pop(ok_k, None)
+                if old_item:
+                    emit_pending_item(old_item, status_code=200, bytes_sent=0, latency=now_ts - old_item["ts"])
 
     while True:
         try:
@@ -1124,8 +1140,17 @@ def kernel_network_mirror_worker():
                 if body_snippet:
                     req_headers_info["body_snippet"] = body_snippet
 
-                pending_http[(src_ip, src_port, dst_ip, dst_port)] = {
+                req_seq_counter += 1
+                conn_key = (src_ip, src_port, dst_ip, dst_port)
+                prev_pending = pending_http.pop(conn_key, None)
+                if prev_pending:
+                    # En conexiones keep-alive/pipelining bajo DoS, despachar la petición previa en vez de sobrescribirla
+                    emit_pending_item(prev_pending, status_code=200, bytes_sent=0, latency=now - prev_pending["ts"])
+
+                pending_http[conn_key] = {
                     "ts": now,
+                    "req_seq": req_seq_counter,
+                    "src_port": src_port,
                     "client_ip": real_ip or primary_ip,
                     "real_client_ip": real_ip,
                     "cloudflare_ip": cf_node_ip if is_via_cloudflare else "",
@@ -1145,25 +1170,7 @@ def kernel_network_mirror_worker():
                     first_line = payload[:64].decode("latin-1", errors="ignore").split("\r\n")[0]
                     parts = first_line.split(" ")
                     status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 200
-                    latency = round(max(0.0, now - req_item["ts"]), 4)
-                    event_json = json.dumps({
-                        "node_api_key": NODE_API_KEY,
-                        "node_ips": _LOCAL_NODE_IPS,
-                        "client_ip": req_item["client_ip"],
-                        "real_client_ip": req_item.get("real_client_ip", ""),
-                        "cloudflare_ip": req_item.get("cloudflare_ip", ""),
-                        "http_method": req_item["http_method"],
-                        "uri": req_item["uri"],
-                        "query_params": req_item["query_params"],
-                        "status_code": status_code,
-                        "bytes_sent": len(payload),
-                        "latency_ms": latency,
-                        "user_agent": req_item["user_agent"],
-                        "referer": req_item["referer"],
-                        "headers": req_item.get("headers", {}),
-                    })
-                    msg = f"<190>nginx: {event_json}".encode("utf-8", errors="ignore")
-                    udp_sock.sendto(msg[:60000], (target_host, SYSLOG_PORT))
+                    emit_pending_item(req_item, status_code=status_code, bytes_sent=len(payload), latency=now - req_item["ts"])
 
             # 3. Handshake TLS ClientHello en puerto 443 (solo clientes directos que no sean nodos Cloudflare)
             elif dst_port == 443 and payload[0] == 0x16:

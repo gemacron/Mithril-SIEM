@@ -49,7 +49,8 @@ A diferencia de los analizadores tradicionales basados en lectura de archivos de
   - **Autoban Human-in-the-Loop:** Cola de decisión para que el operador apruebe o descarte bloqueos sugeridos en un clic.
 - **🔐 Seguridad Blindada y Alertas en Tiempo Real:**
   - Cambio obligatorio de contraseña en el primer inicio de sesión y **2FA TOTP** compatible con Google Authenticator / Authy.
-  - Alertas instantáneas enriquecidas vía **Telegram**.
+  - Alertas instantáneas enriquecidas vía **Telegram** (con reintentos automáticos, re-alertamiento por escalamiento DoS/RCE y alertas de saturación `DEGRADED` en proxies).
+  - Detección Anti-DoS/DDoS en ventana corta (**10–15s**) por martilleo de endpoint (`R-ENDPOINT-DOS-BURST`), inundación multi-IP o colapso `5xx` (`R-DDOS-ENDPOINT-SURGE`), ingesta acelerada por lote (`bulk_create`) y alertas `CRITICAL` inmediatas de sondas RCE/webshell (`.phtml`/`.phar`/`rce_probe`) incluso ante respuestas `HTTP 200`.
 
 ---
 

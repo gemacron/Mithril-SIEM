@@ -141,10 +141,10 @@ class Command(BaseCommand):
             },
             {
                 'code': 'R-AUTH-BRUTE-401',
-                'name': 'Heurística de Fuerza Bruta de Autenticación (401/403)',
-                'description': 'Múltiples respuestas 401 Unauthorized o 403 Forbidden en endpoints de autenticación (login, auth, signin, token, oauth)',
+                'name': 'Heurística de Fuerza Bruta de Autenticación y Recuperación (401/403/429)',
+                'description': 'Múltiples respuestas 401/403/429 en endpoints de autenticación o recuperación (login, auth, reset, forgot, recover, password, otp)',
                 'category': 'RATE_LIMIT',
-                'pattern_regex': r'(login|auth|admin|signin|signup|token|session|oauth|wp-login|xmlrpc)',
+                'pattern_regex': r'(login|auth|admin|signin|signup|token|session|oauth|wp-login|xmlrpc|reset|forgot|recover|password|restore|otp|verify|2fa|mfa)',
                 'threshold_count': 15,
                 'threshold_seconds': 60,
                 'risk_points': 80,
@@ -172,12 +172,32 @@ class Command(BaseCommand):
             {
                 'code': 'R-HTTP-FLOOD-DOS',
                 'name': 'Heurística Anti-Flood / Ráfaga DoS por IP (Capa 7)',
-                'description': 'Volumen excesivo de peticiones HTTP desde una única IP superando el límite por minuto',
+                'description': 'Volumen excesivo de peticiones HTTP desde una única IP (ráfaga rápida 10s o límite por minuto)',
                 'category': 'RATE_LIMIT',
                 'pattern_regex': '',
                 'threshold_count': 300,
                 'threshold_seconds': 60,
-                'risk_points': 80,
+                'risk_points': 90,
+            },
+            {
+                'code': 'R-ENDPOINT-DOS-BURST',
+                'name': 'Heurística Anti-DoS de Martilleo de Endpoint por IP (10s)',
+                'description': 'Detecta en segundos cuando una IP bombardea repetidamente la misma ruta dinámica (ej. /reset, /login, APIs) con ráfagas GET o POST',
+                'category': 'RATE_LIMIT',
+                'pattern_regex': '',
+                'threshold_count': 25,
+                'threshold_seconds': 10,
+                'risk_points': 90,
+            },
+            {
+                'code': 'R-DDOS-ENDPOINT-SURGE',
+                'name': 'Heurística Anti-DDoS Multi-IP y Colapso 5xx por Endpoint (15s)',
+                'description': 'Detecta inundaciones distribuidas desde múltiples IPs o picos súbitos de errores 500/502/503/504 sobre una misma ruta dinámica',
+                'category': 'RATE_LIMIT',
+                'pattern_regex': '',
+                'threshold_count': 80,
+                'threshold_seconds': 15,
+                'risk_points': 95,
             },
         ]
 
@@ -192,6 +212,9 @@ class Command(BaseCommand):
                 obj.pattern_regex = r_data['pattern_regex']
                 if obj.code in ('R-HTTP-FLOOD-DOS', 'R-SCAN-404-BRUTE', 'R-AUTH-BRUTE-401'):
                     obj.threshold_count = max(obj.threshold_count, r_data['threshold_count'])
+                elif obj.code in ('R-ENDPOINT-DOS-BURST', 'R-DDOS-ENDPOINT-SURGE'):
+                    # Preservar umbral personalizado del operador si ya existe
+                    obj.threshold_count = max(1, obj.threshold_count)
                 else:
                     obj.threshold_count = min(obj.threshold_count, r_data['threshold_count'])
                 obj.risk_points = max(obj.risk_points, r_data['risk_points'])

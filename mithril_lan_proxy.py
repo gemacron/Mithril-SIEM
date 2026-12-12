@@ -44,7 +44,10 @@ UDP_PORT = 5140
 BUFFER_SIZE = 65536
 INGEST_URL = f"http://{LOCAL_HOST}:{TCP_PORT}/detection/api/ingest/"
 
-log_queue = queue.Queue(maxsize=10000)
+log_queue = queue.Queue(maxsize=30000)
+INGEST_WORKERS = 8
+INGEST_BATCH_MAX = 120
+_DROP_STATS = {"dropped": 0, "last_warn": 0.0}
 
 def forward_tcp_stream(src_sock, dst_sock):
     """Reenvía datos bidireccionales entre dos sockets TCP"""
@@ -99,27 +102,53 @@ def run_tcp_forwarder():
             print(f"⚠️ [TCP] Error aceptando cliente: {e}", flush=True)
 
 def ingest_worker():
-    """Consumidor de cola que agrupa logs en lotes (micro-batching) y los envía a la API de Mithril sin saturar Daphne"""
+    """
+    Consumidor de cola con micro-batching paralelo (hasta 120 logs/lote) y reintentos cortos
+    para evitar pérdidas silenciosas o retrasos prolongados durante ráfagas DoS/DDoS.
+    """
     while True:
         first_item = log_queue.get()
         batch = [first_item]
         try:
-            while len(batch) < 60:
+            deadline = time.monotonic() + 0.04
+            while len(batch) < INGEST_BATCH_MAX:
                 try:
                     batch.append(log_queue.get_nowait())
                 except queue.Empty:
-                    break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.005)
 
             payload_bytes = json.dumps(batch).encode('utf-8')
             headers = {
                 "Content-Type": "application/json",
                 "X-Node-IP": first_item.get('node_ip', '')
             }
-            req = urllib.request.Request(INGEST_URL, data=payload_bytes, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                resp.read()
-        except Exception:
-            pass
+            delivered = False
+            last_err = None
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(INGEST_URL, data=payload_bytes, headers=headers, method="POST")
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        resp.read()
+                    delivered = True
+                    break
+                except urllib.error.HTTPError as http_err:
+                    last_err = http_err
+                    if http_err.code in (400, 403, 404):
+                        break
+                    time.sleep(0.25 * (attempt + 1))
+                except Exception as req_err:
+                    last_err = req_err
+                    time.sleep(0.25 * (attempt + 1))
+
+            if not delivered and last_err is not None:
+                now_w = time.monotonic()
+                if (now_w - _DROP_STATS["last_warn"]) >= 10.0:
+                    _DROP_STATS["last_warn"] = now_w
+                    print(f"⚠️ [UDP-INGEST] Error entregando lote ({len(batch)} logs, cola={log_queue.qsize()}): {last_err}", flush=True)
+        except Exception as e:
+            print(f"⚠️ [UDP-INGEST] Error inesperado en worker: {e}", flush=True)
         finally:
             for _ in batch:
                 log_queue.task_done()
@@ -140,33 +169,40 @@ def is_private_ip(ip_str):
 
 INTERNAL_HEALTHCHECK_PATHS = ('/stub_status', '/nginx_status', '/metrics', '/healthz')
 recent_dedup_cache = {}
-DEDUP_WINDOW_SEC = 0.05
+DEDUP_WINDOW_SEC = 0.02
 
 def is_duplicate_event(log_obj):
     """
-    Evita procesar paquetes UDP de red duplicados en milisegundos (<50ms).
-    No descarta peticiones legítimas consecutivas de usuarios o clientes.
+    Evita procesar paquetes UDP de red estrictamente duplicados (<20ms) SIN descartar
+    jamás ráfagas reales de ataques DoS/DDoS sobre el mismo endpoint (como /reset):
+    - Si la petición incluye identificador único (cf_ray o req_seq+src_port del agente),
+      dos peticiones distintas en el mismo milisegundo JAMÁS colisionan.
+    - Si proviene de Syslog plano de Nginx sin cf_ray ni req_seq, no deduplica peticiones
+      HTTP reales repetidas (solo evita ecos exactos con cf_ray/req_seq idéntico).
     """
-    now = time.time()
-    if len(recent_dedup_cache) > 2000:
-        cutoff = now - 1.0
+    hdrs = log_obj.get('headers') if isinstance(log_obj.get('headers'), dict) else {}
+    cf_ray = str(hdrs.get('cf_ray') or log_obj.get('cf_ray') or '').strip()
+    req_seq = log_obj.get('req_seq')
+    src_port = log_obj.get('src_port')
+
+    # Sin identificador único de petición (cf_ray / req_seq), nunca descartar ráfagas DoS legítimas del mismo URI
+    if not cf_ray and not req_seq:
+        return False
+
+    now = time.monotonic()
+    if len(recent_dedup_cache) > 8000:
+        cutoff = now - 2.0
         for k in [k for k, ts in recent_dedup_cache.items() if ts < cutoff]:
             recent_dedup_cache.pop(k, None)
 
-    raw_uri = str(log_obj.get('uri', '/'))
-    clean_uri = re.sub(r'^\[[^\]]+\]\s*', '', raw_uri)
-    sig = (
-        log_obj.get('node_api_key') or log_obj.get('node_ip', ''),
-        log_obj.get('client_ip', ''),
-        log_obj.get('http_method', 'GET'),
-        clean_uri,
-        str(log_obj.get('query_params', '')),
-        int(log_obj.get('status_code') or 200),
-        int(log_obj.get('bytes_sent') or 0),
-        str(log_obj.get('user_agent', ''))[:30],
-    )
+    node_id = log_obj.get('node_api_key') or log_obj.get('node_ip', '')
+    if cf_ray:
+        sig = ('ray', node_id, cf_ray, log_obj.get('http_method', 'GET'))
+    else:
+        sig = ('seq', node_id, int(req_seq or 0), int(src_port or 0))
+
     last_ts = recent_dedup_cache.get(sig)
-    if last_ts and (now - last_ts) < DEDUP_WINDOW_SEC:
+    if last_ts is not None and (now - last_ts) < DEDUP_WINDOW_SEC:
         return True
     recent_dedup_cache[sig] = now
     return False
@@ -328,18 +364,18 @@ def run_udp_syslog_receiver():
     """Servidor UDP escuchando en 0.0.0.0:5140 para Syslog de Nginx (access_log JSON y error_log)"""
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
     except Exception:
         pass
     try:
         server.bind((BIND_HOST, UDP_PORT))
-        print(f"📡 [UDP-SYSLOG] Receptor de logs activo en {BIND_HOST}:{UDP_PORT} (Access JSON + Error Log)", flush=True)
+        print(f"📡 [UDP-SYSLOG] Receptor de logs activo en {BIND_HOST}:{UDP_PORT} (Access JSON + Error Log, {INGEST_WORKERS} workers)", flush=True)
     except Exception as e:
         print(f"❌ [UDP-SYSLOG] Error enlazando {UDP_PORT}: {e}", flush=True)
         return
 
-    # Iniciar 4 workers de ingestión concurrente
-    for _ in range(4):
+    # Iniciar workers de ingestión concurrente para sostener ráfagas DoS/DDoS en tiempo real
+    for _ in range(INGEST_WORKERS):
         threading.Thread(target=ingest_worker, daemon=True).start()
 
     while True:
