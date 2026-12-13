@@ -33,6 +33,7 @@
           </a>
         </li>
         <li><a href="{% url 'mitigation:active_bans' %}" class="nav-link {% if request.resolver_match.url_name == 'active_bans' %}active{% endif %}">🛑 Bloqueos Activos (<span id="navActiveBansCount">{{ active_bans_count|default:"0" }}</span>)</a></li>
+        <li><a href="{% url 'mitigation:dismissed_candidates' %}" class="nav-link {% if request.resolver_match.url_name == 'dismissed_candidates' %}active{% endif %}">🗑️ Descartados (<span>{{ dismissed_candidates_count|default:"0" }}</span>)</a></li>
         {% endif %}
         {% if user_perms.can_view_nodes %}
         <li><a href="{% url 'nodes:list' %}" class="nav-link {% if request.resolver_match.app_name == 'nodes' %}active{% endif %}">📡 Nodos Proxy (<span id="navOnlineNodesCount">{{ online_nodes_count|default:"0" }}</span>)</a></li>

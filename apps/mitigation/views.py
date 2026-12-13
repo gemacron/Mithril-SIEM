@@ -1,15 +1,18 @@
+import csv
 import html
 import urllib.parse
 from datetime import timedelta
+from django.core.paginator import Paginator
+from django.db.models import Q
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.utils import timezone
-from django.http import JsonResponse
+from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from apps.core.permissions import mithril_permission_required, mithril_any_permission_required
 from .models import BanCandidate, ActiveBan, IpReputation, NodeBanSync
 from apps.nodes.models import ProxyNode
-from apps.detection.models import SecurityEvent, TrafficLog
+from apps.detection.models import SecurityEvent, SecurityRule, TrafficLog
 from apps.detection.engine import (
     is_cloudflare_ip,
     extract_log_ip_meta,
@@ -173,13 +176,218 @@ def _resolve_candidate_cf_info(c):
     c.cf_ray = meta.get('cf_ray', '')
     return meta
 
+def _csv_safe(val):
+    """Neutraliza fórmulas de hoja de cálculo (CSV Injection) al exportar campos de texto."""
+    s = str(val if val is not None else '')
+    if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + s
+    return s
+
+
 @mithril_permission_required('can_view_threats')
 def candidates_list_view(request):
     sync_unbanned_threats_to_candidates(force=True)
     candidates = list(BanCandidate.objects.filter(status='PENDING').select_related('trigger_event', 'trigger_event__rule', 'trigger_event__node'))
     for c in candidates:
         _resolve_candidate_cf_info(c)
-    return render(request, 'mitigation/candidates.html', {'candidates': candidates})
+    dismissed_count = BanCandidate.objects.filter(status='DISMISSED').count()
+    return render(request, 'mitigation/candidates.html', {
+        'candidates': candidates,
+        'dismissed_count': dismissed_count,
+    })
+
+
+@mithril_permission_required('can_view_threats')
+def dismissed_candidates_list_view(request):
+    """
+    Historial completo y auditable de todos los candidatos descartados (falsos positivos / tráfico legítimo),
+    cruzado con los snapshots permanentes de SecurityDecisionFeedback (sobreviven a la purga nocturna).
+    Soporta búsqueda por IP, filtro por regla, canal (Web/Telegram), operador/texto y exportación CSV segura.
+    """
+    ip_q = request.GET.get('ip', '').strip()
+    rule_q = request.GET.get('rule', '').strip()
+    source_q = request.GET.get('source', '').strip().upper()
+    text_q = request.GET.get('q', '').strip()
+
+    qs = (
+        BanCandidate.objects.filter(status='DISMISSED')
+        .select_related('trigger_event', 'trigger_event__rule', 'trigger_event__node', 'reviewed_by')
+        .order_by('-reviewed_at', '-created_at')
+    )
+
+    if ip_q:
+        qs = qs.filter(client_ip__icontains=ip_q)
+    if rule_q:
+        qs = qs.filter(
+            Q(trigger_event__rule__code=rule_q)
+            | Q(feedback_records__rule_dim__code=rule_q)
+        ).distinct()
+    if source_q in ('WEB_UI', 'TELEGRAM_BOT'):
+        if source_q == 'TELEGRAM_BOT':
+            qs = qs.filter(feedback_records__decision_source='TELEGRAM_BOT').distinct()
+        else:
+            qs = qs.filter(
+                Q(feedback_records__decision_source='WEB_UI')
+                | (Q(feedback_records__isnull=True) & Q(reviewed_by__isnull=False))
+            ).distinct()
+    if text_q:
+        qs = qs.filter(
+            Q(client_ip__icontains=text_q)
+            | Q(suggested_reason__icontains=text_q)
+            | Q(reviewed_by__username__icontains=text_q)
+            | Q(trigger_event__matched_payload__icontains=text_q)
+            | Q(feedback_records__reviewer_label__icontains=text_q)
+            | Q(feedback_records__operator_note__icontains=text_q)
+            | Q(feedback_records__uri_path__icontains=text_q)
+        ).distinct()
+
+    def _enrich_dismissed_batch(items):
+        cand_ids = [c.id for c in items]
+        cand_ips = list({c.client_ip for c in items})
+        fb_by_cand = {}
+        if cand_ids:
+            for fb in (
+                SecurityDecisionFeedback.objects.filter(
+                    candidate_id__in=cand_ids,
+                    decision_label='FALSE_POSITIVE',
+                )
+                .select_related('rule_dim', 'proxy', 'country', 'reviewer_user')
+                .order_by('-created_at')
+            ):
+                if fb.candidate_id not in fb_by_cand:
+                    fb_by_cand[fb.candidate_id] = fb
+
+        active_ban_ips = set(
+            ActiveBan.objects.filter(is_active=True, client_ip__in=cand_ips).values_list('client_ip', flat=True)
+        ) if cand_ips else set()
+
+        for c in items:
+            _resolve_candidate_cf_info(c)
+            fb = fb_by_cand.get(c.id)
+            c.feedback = fb
+            c.is_currently_banned = (c.client_ip in active_ban_ips) or bool(c.real_client_ip and c.real_client_ip in active_ban_ips)
+
+            ev = c.trigger_event
+            ev_details = ev.details if (ev and isinstance(ev.details, dict)) else {}
+
+            if fb and fb.reviewer_label:
+                c.reviewer_display = fb.reviewer_label
+            elif c.reviewed_by:
+                c.reviewer_display = c.reviewed_by.username
+            else:
+                c.reviewer_display = 'Sistema'
+
+            if fb and fb.decision_source == 'TELEGRAM_BOT':
+                c.decision_source = 'TELEGRAM_BOT'
+                c.decision_source_label = '✈️ Telegram'
+            elif fb and fb.decision_source == 'WEB_UI':
+                c.decision_source = 'WEB_UI'
+                c.decision_source_label = '🌐 Panel Web'
+            elif c.reviewed_by_id:
+                c.decision_source = 'WEB_UI'
+                c.decision_source_label = '🌐 Panel Web'
+            else:
+                c.decision_source = 'SYSTEM'
+                c.decision_source_label = '⚙️ Sistema'
+
+            c.display_rule_code = (
+                ev.rule.code if (ev and ev.rule)
+                else (fb.rule_dim.code if (fb and fb.rule_dim) else 'HEURÍSTICA')
+            )
+            c.display_rule_name = (
+                ev.rule.name if (ev and ev.rule)
+                else (fb.rule_dim.name if (fb and fb.rule_dim) else 'Heurística Global')
+            )
+            c.display_payload = (
+                (ev.matched_payload if ev else '')
+                or (fb.matched_payload if fb else '')
+                or ''
+            )
+            c.display_uri = (
+                ev_details.get('uri')
+                or (f"[{fb.host_header}] {fb.uri_path}" if (fb and fb.host_header and not str(fb.uri_path or '').startswith('[')) else (fb.uri_path if fb else ''))
+                or ''
+            )
+            c.display_method = ev_details.get('http_method') or (fb.http_method if fb else '')
+            c.display_status = ev_details.get('status_code') if ev_details.get('status_code') is not None else (fb.status_code if (fb and fb.status_code) else None)
+            c.display_node = (
+                ev.node.name if (ev and ev.node)
+                else (ev_details.get('node') or (fb.proxy.name if (fb and fb.proxy) else ''))
+            )
+            c.display_country = (
+                ev_details.get('country_name')
+                or (fb.country.name if (fb and fb.country) else '')
+                or ('Red Interna (LAN)' if c.is_local_ip else '')
+            )
+            c.operator_note = (fb.operator_note if fb else '') or ''
+        return items
+
+    if request.GET.get('export', '').strip().lower() == 'csv':
+        export_items = _enrich_dismissed_batch(list(qs[:5000]))
+        resp = HttpResponse(content_type='text/csv; charset=utf-8')
+        resp['Content-Disposition'] = f'attachment; filename="mithril_descartados_{timezone.localtime().strftime("%Y%m%d_%H%M")}.csv"'
+        resp.write('\ufeff')
+        writer = csv.writer(resp)
+        writer.writerow([
+            'ID', 'IP Cliente', 'Tipo Origen', 'País', 'Proxy', 'Score',
+            'Regla', 'Nombre Regla', 'Método', 'URI', 'HTTP Status',
+            'Payload / Evidencia', 'Motivo Sugerido', 'Descartado Por',
+            'Canal', 'Nota Operador', 'Fecha Detección', 'Fecha Descarte',
+        ])
+        for c in export_items:
+            origin_lbl = 'LAN' if c.is_local_ip else ('Cloudflare' if c.is_cloudflare else 'Directo')
+            writer.writerow([
+                c.id,
+                _csv_safe(c.client_ip),
+                origin_lbl,
+                _csv_safe(c.display_country),
+                _csv_safe(c.display_node),
+                c.accumulated_score,
+                _csv_safe(c.display_rule_code),
+                _csv_safe(c.display_rule_name),
+                _csv_safe(c.display_method),
+                _csv_safe(c.display_uri),
+                c.display_status if c.display_status is not None else '',
+                _csv_safe(c.display_payload),
+                _csv_safe(c.suggested_reason),
+                _csv_safe(c.reviewer_display),
+                _csv_safe(c.decision_source),
+                _csv_safe(c.operator_note),
+                timezone.localtime(c.created_at).strftime('%Y-%m-%d %H:%M:%S') if c.created_at else '',
+                timezone.localtime(c.reviewed_at).strftime('%Y-%m-%d %H:%M:%S') if c.reviewed_at else '',
+            ])
+        return resp
+
+    paginator = Paginator(qs, 25)
+    page_obj = paginator.get_page(request.GET.get('page', 1))
+    page_items = _enrich_dismissed_batch(list(page_obj.object_list))
+
+    total_dismissed = BanCandidate.objects.filter(status='DISMISSED').count()
+    unique_ips_dismissed = BanCandidate.objects.filter(status='DISMISSED').values('client_ip').distinct().count()
+    telegram_dismissed_count = SecurityDecisionFeedback.objects.filter(
+        decision_label='FALSE_POSITIVE', decision_source='TELEGRAM_BOT'
+    ).count()
+    web_dismissed_count = SecurityDecisionFeedback.objects.filter(
+        decision_label='FALSE_POSITIVE', decision_source='WEB_UI'
+    ).count()
+    snapshots_count = SecurityDecisionFeedback.objects.filter(decision_label='FALSE_POSITIVE').count()
+    available_rules = list(SecurityRule.objects.all().order_by('code').values('code', 'name'))
+
+    return render(request, 'mitigation/dismissed.html', {
+        'candidates': page_items,
+        'page_obj': page_obj,
+        'filtered_total': paginator.count,
+        'total_dismissed': total_dismissed,
+        'unique_ips_dismissed': unique_ips_dismissed,
+        'telegram_dismissed_count': telegram_dismissed_count,
+        'web_dismissed_count': web_dismissed_count,
+        'snapshots_count': snapshots_count,
+        'available_rules': available_rules,
+        'filter_ip': ip_q,
+        'filter_rule': rule_q,
+        'filter_source': source_q,
+        'filter_q': text_q,
+    })
 
 @mithril_any_permission_required(('can_view_threats', 'can_view_dashboard'), force_json=True)
 def candidate_inspect_api_view(request, candidate_id):
@@ -209,12 +417,43 @@ def candidate_inspect_api_view(request, candidate_id):
     if not primary_log and logs_qs:
         primary_log = logs_qs[0]
 
+    # Respaldo forense permanente desde SecurityDecisionFeedback si TrafficLog ya fue purgado
+    fallback_details = dict(trigger_ev.details) if (trigger_ev and isinstance(trigger_ev.details, dict)) else {}
+    fb_snap = (
+        SecurityDecisionFeedback.objects.filter(candidate=candidate)
+        .select_related('proxy', 'country', 'rule_dim')
+        .order_by('-created_at')
+        .first()
+    )
+    if fb_snap and not primary_log:
+        fallback_details.setdefault('http_method', fb_snap.http_method or 'GET')
+        fallback_details.setdefault('uri', fb_snap.uri_path or '/')
+        fallback_details.setdefault('query_params', fb_snap.query_params or '')
+        fallback_details.setdefault('status_code', fb_snap.status_code or 200)
+        fallback_details.setdefault('bytes_sent', fb_snap.bytes_sent or 0)
+        fallback_details.setdefault('latency_ms', fb_snap.latency_ms or 0.0)
+        fallback_details.setdefault('user_agent', fb_snap.user_agent or '')
+        fallback_details.setdefault('referer', fb_snap.referer or '')
+        fallback_details.setdefault('headers', fb_snap.request_headers_snapshot or {})
+        if fb_snap.host_header:
+            fallback_details.setdefault('host', fb_snap.host_header)
+        if fb_snap.country:
+            fallback_details.setdefault('country_code', fb_snap.country.iso_code)
+            fallback_details.setdefault('country_name', fb_snap.country.name)
+
     primary_request = _build_request_dict(
         log_obj=primary_log,
-        fallback_details=trigger_ev.details if trigger_ev else {},
+        fallback_details=fallback_details,
         client_ip=ip_str,
-        node_name=trigger_ev.node.name if (trigger_ev and trigger_ev.node) else 'Direct',
-        created_at_str=timezone.localtime(trigger_ev.created_at).strftime('%Y-%m-%d %H:%M:%S') if trigger_ev else timezone.localtime(candidate.created_at).strftime('%Y-%m-%d %H:%M:%S')
+        node_name=(
+            trigger_ev.node.name if (trigger_ev and trigger_ev.node)
+            else (fb_snap.proxy.name if (fb_snap and fb_snap.proxy) else 'Direct')
+        ),
+        created_at_str=(
+            timezone.localtime(trigger_ev.created_at).strftime('%Y-%m-%d %H:%M:%S')
+            if trigger_ev
+            else timezone.localtime(candidate.created_at).strftime('%Y-%m-%d %H:%M:%S')
+        ),
     )
 
     trigger_summary = {

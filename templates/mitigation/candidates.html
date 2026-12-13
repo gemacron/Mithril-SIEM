@@ -13,7 +13,12 @@
         Estas IPs han superado el umbral de riesgo de las reglas de seguridad. El sistema requiere tu confirmación para aplicar el bloqueo en los servidores Nginx.
       </p>
     </div>
-    <span class="badge high">{{ candidates|length }} PENDIENTES</span>
+    <div style="display: inline-flex; gap: 0.55rem; align-items: center; flex-wrap: wrap;">
+      <a href="{% url 'mitigation:dismissed_candidates' %}" class="btn btn-dim" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;">
+        🗑️ Ver Descartados ({{ dismissed_count|default:"0" }})
+      </a>
+      <span class="badge high">{{ candidates|length }} PENDIENTES</span>
+    </div>
   </div>
 
   <div class="panel-body" style="padding: 0;">

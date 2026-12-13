@@ -1,0 +1,252 @@
+{% extends 'base.html' %}
+
+{% block title %}Candidatos Descartados / Falsos Positivos{% endblock %}
+
+{% block content %}
+<!-- KPIs de Auditoría de Descartados -->
+<div class="kpi-grid" style="margin-bottom: 1.25rem;">
+  <div class="kpi-card cyan">
+    <div>
+      <div class="kpi-label">Total Descartados</div>
+      <div class="kpi-value">{{ total_dismissed }}</div>
+      <div style="font-size: 0.7rem; color: var(--text-dim); margin-top: 0.2rem;">Candidatos marcados como legítimos / FP</div>
+    </div>
+    <div style="font-size: 1.5rem;">🗑️</div>
+  </div>
+
+  <div class="kpi-card emerald">
+    <div>
+      <div class="kpi-label">IPs Únicas Descartadas</div>
+      <div class="kpi-value">{{ unique_ips_dismissed }}</div>
+      <div style="font-size: 0.7rem; color: var(--text-dim); margin-top: 0.2rem;">Orígenes distintos revisados</div>
+    </div>
+    <div style="font-size: 1.5rem;">🌐</div>
+  </div>
+
+  <div class="kpi-card amber">
+    <div>
+      <div class="kpi-label">Canal de Descarte</div>
+      <div class="kpi-value" style="font-size: 1.15rem;">🌐 {{ web_dismissed_count }} · ✈️ {{ telegram_dismissed_count }}</div>
+      <div style="font-size: 0.7rem; color: var(--text-dim); margin-top: 0.2rem;">Panel Web vs Bot Telegram</div>
+    </div>
+    <div style="font-size: 1.5rem;">📡</div>
+  </div>
+
+  <div class="kpi-card cyan">
+    <div>
+      <div class="kpi-label">Snapshots IA/ML Guardados</div>
+      <div class="kpi-value">{{ snapshots_count }}</div>
+      <div style="font-size: 0.7rem; color: var(--text-dim); margin-top: 0.2rem;">Sobreviven a la purga nocturna</div>
+    </div>
+    <div style="font-size: 1.5rem;">🧠</div>
+  </div>
+</div>
+
+<!-- Panel Principal de Historial de Descartados -->
+<div class="panel">
+  <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+    <div>
+      <div class="panel-title">
+        <span>🗑️</span> HISTORIAL DE CANDIDATOS DESCARTADOS (FALSOS POSITIVOS / TRÁFICO LEGÍTIMO)
+      </div>
+      <p style="color: var(--text-muted); font-size: 0.75rem; margin-top: 0.2rem;">
+        Registro permanente de alertas descartadas por los operadores desde el Panel Web o Telegram. Puedes inspeccionar cada petición o bloquear la IP si luego se confirma actividad maliciosa.
+      </p>
+    </div>
+    <div style="display: inline-flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+      <span class="badge low">{{ filtered_total }} REGISTROS</span>
+      <a href="?ip={{ filter_ip|urlencode }}&rule={{ filter_rule|urlencode }}&source={{ filter_source|urlencode }}&q={{ filter_q|urlencode }}&export=csv" class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;">
+        📥 Exportar CSV
+      </a>
+      <a href="{% url 'mitigation:candidates' %}" class="btn btn-dim" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;">
+        ⚠️ Ver Pendientes
+      </a>
+    </div>
+  </div>
+
+  <!-- Barra de Filtros -->
+  <div style="padding: 0.9rem 1.25rem; border-bottom: 1px solid var(--border-dim); background: rgba(8, 12, 22, 0.55);">
+    <form method="GET" style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center;">
+      <input
+        type="text"
+        name="ip"
+        value="{{ filter_ip }}"
+        class="form-input"
+        placeholder="Filtrar por IP (ej. 192.168.2.87)"
+        style="max-width: 210px; font-size: 0.78rem; padding: 0.4rem 0.65rem;"
+      >
+      <select name="rule" class="form-input" style="max-width: 260px; font-size: 0.78rem; padding: 0.4rem 0.65rem;">
+        <option value="">Todas las reglas</option>
+        {% for r in available_rules %}
+        <option value="{{ r.code }}" {% if filter_rule == r.code %}selected{% endif %}>{{ r.code }} — {{ r.name|truncatechars:42 }}</option>
+        {% endfor %}
+      </select>
+      <select name="source" class="form-input" style="max-width: 175px; font-size: 0.78rem; padding: 0.4rem 0.65rem;">
+        <option value="">Todos los canales</option>
+        <option value="WEB_UI" {% if filter_source == 'WEB_UI' %}selected{% endif %}>🌐 Panel Web</option>
+        <option value="TELEGRAM_BOT" {% if filter_source == 'TELEGRAM_BOT' %}selected{% endif %}>✈️ Telegram</option>
+      </select>
+      <input
+        type="text"
+        name="q"
+        value="{{ filter_q }}"
+        class="form-input"
+        placeholder="Operador, URI, payload o nota..."
+        style="flex: 1; min-width: 190px; font-size: 0.78rem; padding: 0.4rem 0.65rem;"
+      >
+      <button type="submit" class="btn btn-cyan" style="padding: 0.4rem 0.85rem; font-size: 0.78rem;">🔍 Filtrar</button>
+      {% if filter_ip or filter_rule or filter_source or filter_q %}
+      <a href="{% url 'mitigation:dismissed_candidates' %}" class="btn btn-dim" style="padding: 0.4rem 0.75rem; font-size: 0.78rem;">Restablecer</a>
+      {% endif %}
+    </form>
+  </div>
+
+  <div class="panel-body" style="padding: 0;">
+    <table class="terminal-table">
+      <thead>
+        <tr>
+          <th>IP / Origen</th>
+          <th>Regla &amp; Score</th>
+          <th>Evidencia / Petición Descartada</th>
+          <th>Descartado Por &amp; Canal</th>
+          <th>Fecha Descarte</th>
+          <th style="text-align: right;">Acciones</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in candidates %}
+        <tr>
+          <td>
+            <div style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
+              <strong style="color: var(--text-main); font-size: 0.92rem; font-family: var(--font-mono);">{{ c.client_ip }}</strong>
+              {% if c.is_local_ip %}
+                <span style="background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);">🏠 RED LOCAL (LAN)</span>
+              {% elif c.is_cloudflare %}
+                <span style="background: rgba(243, 128, 32, 0.18); color: #f6821f; border: 1px solid rgba(243, 128, 32, 0.55); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);" title="Cloudflare Edge: {{ c.cloudflare_ip|default:c.client_ip }}">☁️ VÍA CLOUDFLARE</span>
+              {% else %}
+                <span style="background: rgba(244, 63, 94, 0.18); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.55); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);">🎯 DIRECTO A IP</span>
+              {% endif %}
+              {% if c.is_currently_banned %}
+                <span class="badge critical" style="font-size: 0.64rem;">🛑 BLOQUEADA ACTUALMENTE</span>
+              {% endif %}
+            </div>
+            {% if c.real_client_ip %}
+              <div style="margin-top: 0.25rem; font-size: 0.7rem; color: #00e5ff; font-family: var(--font-mono);">
+                🎯 IP Real: {{ c.real_client_ip }}
+              </div>
+            {% endif %}
+            <div style="font-size: 0.7rem; color: var(--text-dim); margin-top: 0.15rem;">
+              {% if c.display_country %}{{ c.display_country }}{% endif %}{% if c.display_country and c.display_node %} · {% endif %}{% if c.display_node %}Nodo: {{ c.display_node }}{% endif %}
+            </div>
+          </td>
+
+          <td>
+            <span class="badge medium" style="font-size: 0.72rem;">{{ c.display_rule_code }}</span>
+            <span class="badge low" style="font-size: 0.7rem; margin-left: 0.2rem;">{{ c.accumulated_score }}/100</span>
+            <div style="font-size: 0.7rem; color: var(--text-dim); margin-top: 0.2rem; max-width: 220px;">
+              {{ c.display_rule_name }}
+            </div>
+          </td>
+
+          <td style="color: var(--text-muted); max-width: 420px; word-break: break-word;">
+            <div style="font-size: 0.78rem;">{{ c.suggested_reason|truncatechars:180 }}</div>
+            {% if c.display_payload %}
+              <div style="margin-top: 0.3rem; font-size: 0.71rem; font-family: var(--font-mono); color: var(--neon-amber); background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.25); padding: 0.2rem 0.45rem; border-radius: 4px; word-break: break-all;">
+                ⚡ {{ c.display_payload|truncatechars:140 }}
+              </div>
+            {% endif %}
+            {% if c.display_uri %}
+              <div style="margin-top: 0.2rem; font-size: 0.7rem; font-family: var(--font-mono); color: var(--neon-cyan); word-break: break-all;">
+                {% if c.display_method %}{{ c.display_method }} {% endif %}{{ c.display_uri|truncatechars:120 }}{% if c.display_status %} [HTTP {{ c.display_status }}]{% endif %}
+              </div>
+            {% endif %}
+            {% if c.feedback %}
+              <div style="margin-top: 0.2rem; font-size: 0.67rem; color: #34d399;">
+                🧠 Snapshot IA preservado
+              </div>
+            {% endif %}
+          </td>
+
+          <td>
+            <div style="font-size: 0.8rem; color: var(--text-main); font-weight: 600;">
+              {{ c.reviewer_display }}
+            </div>
+            <div style="margin-top: 0.25rem;">
+              <span class="badge {% if c.decision_source == 'TELEGRAM_BOT' %}safe{% else %}low{% endif %}" style="font-size: 0.67rem;">
+                {{ c.decision_source_label }}
+              </span>
+            </div>
+            {% if c.operator_note %}
+              <div style="font-size: 0.68rem; color: var(--text-dim); margin-top: 0.25rem; max-width: 210px;" title="{{ c.operator_note }}">
+                {{ c.operator_note|truncatechars:70 }}
+              </div>
+            {% endif %}
+          </td>
+
+          <td style="color: var(--text-dim); font-family: var(--font-mono); font-size: 0.75rem; white-space: nowrap;">
+            <div>{{ c.reviewed_at|default:c.created_at|date:"Y-m-d H:i:s" }}</div>
+            <div style="font-size: 0.67rem; color: var(--text-dim); margin-top: 0.15rem;">
+              Detectado: {{ c.created_at|date:"Y-m-d H:i" }}
+            </div>
+          </td>
+
+          <td style="text-align: right;">
+            <div style="display: inline-flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; justify-content: flex-end;">
+              <button type="button" class="btn btn-cyan" style="padding: 0.3rem 0.65rem; font-size: 0.74rem;" onclick="openCandidateInspectModal({{ c.id }})" title="Inspeccionar petición HTTP y evidencia forense">
+                🔍 Info / Petición
+              </button>
+              <a href="{% url 'reports:index' %}?ip={{ c.real_client_ip|default:c.client_ip|urlencode }}" class="btn btn-dim" style="padding: 0.3rem 0.6rem; font-size: 0.74rem;" title="Ver historial completo de esta IP en Reportes">
+                📜 Reportes
+              </a>
+              {% if user_perms.can_block_ips and not c.is_currently_banned %}
+                {% if not c.is_cloudflare or c.real_client_ip %}
+                <form method="POST" action="{% url 'mitigation:approve_candidate' c.id %}" style="display: inline-flex; gap: 0.3rem; align-items: center;" onsubmit="return confirm('¿Seguro que deseas revertir el descarte y bloquear la IP {{ c.real_client_ip|default:c.client_ip }} en todos los proxies?');">
+                  {% csrf_token %}
+                  {% if c.real_client_ip %}
+                  <input type="hidden" name="target_ip" value="{{ c.real_client_ip }}">
+                  {% endif %}
+                  <select name="duration_hours" class="form-input" style="padding: 0.22rem 0.45rem; font-size: 0.72rem; width: auto;">
+                    <option value="24">24h</option>
+                    <option value="1">1h</option>
+                    <option value="168">7d</option>
+                    <option value="0">Perm.</option>
+                  </select>
+                  <button type="submit" class="btn btn-crimson" style="padding: 0.3rem 0.65rem; font-size: 0.74rem;">
+                    🛑 Bloquear
+                  </button>
+                </form>
+                {% endif %}
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% empty %}
+        <tr>
+          <td colspan="6" style="text-align: center; color: var(--text-dim); padding: 3rem;">
+            <div style="font-size: 2rem; margin-bottom: 0.5rem;">🗑️</div>
+            <p>No se encontraron candidatos descartados con los filtros actuales.</p>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Paginación -->
+  {% if page_obj.has_other_pages %}
+  <div style="padding: 0.9rem 1.25rem; border-top: 1px solid var(--border-dim); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; font-size: 0.78rem;">
+    <span style="color: var(--text-dim);">
+      Página <strong>{{ page_obj.number }}</strong> de <strong>{{ page_obj.paginator.num_pages }}</strong> ({{ filtered_total }} registros)
+    </span>
+    <div style="display: inline-flex; gap: 0.4rem;">
+      {% if page_obj.has_previous %}
+      <a href="?page={{ page_obj.previous_page_number }}&ip={{ filter_ip|urlencode }}&rule={{ filter_rule|urlencode }}&source={{ filter_source|urlencode }}&q={{ filter_q|urlencode }}" class="btn btn-dim" style="padding: 0.3rem 0.65rem;">← Anterior</a>
+      {% endif %}
+      {% if page_obj.has_next %}
+      <a href="?page={{ page_obj.next_page_number }}&ip={{ filter_ip|urlencode }}&rule={{ filter_rule|urlencode }}&source={{ filter_source|urlencode }}&q={{ filter_q|urlencode }}" class="btn btn-cyan" style="padding: 0.3rem 0.65rem;">Siguiente →</a>
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
