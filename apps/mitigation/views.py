@@ -3,7 +3,7 @@ import html
 import urllib.parse
 from datetime import timedelta
 from django.core.paginator import Paginator
-from django.db.models import Q
+from django.db.models import F, Q
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.utils import timezone
@@ -19,6 +19,7 @@ from apps.detection.engine import (
     is_private_local_ip,
     is_own_infrastructure_ip,
     is_own_public_wan_ip,
+    get_ip_block_protection,
     get_own_public_wan_ips,
     get_own_internal_infra_ips,
     resolve_geoip,
@@ -174,6 +175,17 @@ def _resolve_candidate_cf_info(c):
     c.is_own_public_ip = meta.get('is_own_public_ip', False) or is_own_public_wan_ip(eff_ip)
     c.is_direct_public_ip = meta.get('is_direct_public_ip', (not c.is_cloudflare and not c.is_local_ip and not c.is_own_public_ip))
     c.cf_ray = meta.get('cf_ray', '')
+    block_prot = get_ip_block_protection(eff_ip)
+    c.block_disabled = bool(block_prot['protected'])
+    c.block_disabled_category = block_prot['category']
+    c.block_disabled_label = block_prot['short_label']
+    c.block_disabled_reason = block_prot['reason']
+    meta['is_local_ip'] = c.is_local_ip
+    meta['is_own_public_ip'] = c.is_own_public_ip
+    meta['block_disabled'] = c.block_disabled
+    meta['block_disabled_category'] = c.block_disabled_category
+    meta['block_disabled_label'] = c.block_disabled_label
+    meta['block_disabled_reason'] = c.block_disabled_reason
     return meta
 
 def _csv_safe(val):
@@ -212,7 +224,7 @@ def dismissed_candidates_list_view(request):
     qs = (
         BanCandidate.objects.filter(status='DISMISSED')
         .select_related('trigger_event', 'trigger_event__rule', 'trigger_event__node', 'reviewed_by')
-        .order_by('-reviewed_at', '-created_at')
+        .order_by(F('reviewed_at').desc(nulls_last=True), '-created_at')
     )
 
     if ip_q:
@@ -243,7 +255,14 @@ def dismissed_candidates_list_view(request):
 
     def _enrich_dismissed_batch(items):
         cand_ids = [c.id for c in items]
-        cand_ips = list({c.client_ip for c in items})
+        lookup_ips = set()
+        for c in items:
+            _resolve_candidate_cf_info(c)
+            if c.client_ip:
+                lookup_ips.add(c.client_ip)
+            if c.real_client_ip:
+                lookup_ips.add(c.real_client_ip)
+
         fb_by_cand = {}
         if cand_ids:
             for fb in (
@@ -258,11 +277,10 @@ def dismissed_candidates_list_view(request):
                     fb_by_cand[fb.candidate_id] = fb
 
         active_ban_ips = set(
-            ActiveBan.objects.filter(is_active=True, client_ip__in=cand_ips).values_list('client_ip', flat=True)
-        ) if cand_ips else set()
+            ActiveBan.objects.filter(is_active=True, client_ip__in=list(lookup_ips)).values_list('client_ip', flat=True)
+        ) if lookup_ips else set()
 
         for c in items:
-            _resolve_candidate_cf_info(c)
             fb = fb_by_cand.get(c.id)
             c.feedback = fb
             c.is_currently_banned = (c.client_ip in active_ban_ips) or bool(c.real_client_ip and c.real_client_ip in active_ban_ips)
@@ -495,6 +513,21 @@ def candidate_inspect_api_view(request, candidate_id):
                 cand_cf['real_client_ip'] = req_item['real_client_ip']
                 break
 
+    eff_target_ip = cand_cf['real_client_ip'] or ip_str
+    block_prot = get_ip_block_protection(eff_target_ip)
+    is_whitelisted = bool(reputation and reputation.status == 'WHITELISTED')
+    block_disabled = bool(block_prot['protected'] or is_whitelisted)
+    block_disabled_label = (
+        block_prot['short_label']
+        if block_prot['protected']
+        else ('🛡️ IP en Lista Blanca' if is_whitelisted else '')
+    )
+    block_disabled_reason = (
+        block_prot['reason']
+        if block_prot['protected']
+        else ('La IP está marcada en Lista Blanca (WHITELISTED) y no puede bloquearse.' if is_whitelisted else '')
+    )
+
     return JsonResponse({
         'status': 'ok',
         'candidate': {
@@ -503,6 +536,12 @@ def candidate_inspect_api_view(request, candidate_id):
             'is_cloudflare': cand_cf['is_cloudflare'],
             'cloudflare_ip': cand_cf['cloudflare_ip'],
             'real_client_ip': cand_cf['real_client_ip'],
+            'is_local_ip': is_private_local_ip(eff_target_ip),
+            'is_own_public_ip': is_own_public_wan_ip(eff_target_ip),
+            'block_disabled': block_disabled,
+            'block_disabled_category': block_prot['category'] if block_prot['protected'] else ('WHITELISTED' if is_whitelisted else ''),
+            'block_disabled_label': block_disabled_label,
+            'block_disabled_reason': block_disabled_reason,
             'cf_ray': cand_cf.get('cf_ray') or primary_request.get('cf_ray', ''),
             'accumulated_score': candidate.accumulated_score,
             'suggested_reason': candidate.suggested_reason,
@@ -528,26 +567,30 @@ def approve_candidate_view(request, candidate_id):
     custom_target_ip = request.POST.get('target_ip', '').strip()
     ip_str = custom_target_ip if custom_target_ip else candidate.client_ip
 
-    # REGLA CRÍTICA DE SEGURIDAD 1: Inmunidad total para IPs de Cloudflare
+    # REGLA CRÍTICA DE SEGURIDAD 1: Resolver IP real detrás de Cloudflare (nunca bloquear Edge CF)
     if is_cloudflare_ip(ip_str):
         cand_meta = _resolve_candidate_cf_info(candidate)
         real_ip = cand_meta.get('real_client_ip')
         if real_ip and not is_cloudflare_ip(real_ip):
             ip_str = real_ip
-        else:
-            msg = f"La IP {ip_str} pertenece a los rangos oficiales de Cloudflare y está estrictamente protegida contra bloqueos."
-            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-                return JsonResponse({'status': 'error', 'message': msg}, status=400)
-            messages.error(request, msg)
-            return redirect('mitigation:candidates')
 
-    # REGLA CRÍTICA DE SEGURIDAD 2: Inmunidad total para la IP Pública WAN y Servidores de la propia infraestructura
-    if is_own_infrastructure_ip(ip_str):
-        msg = f"La IP {ip_str} pertenece a su propia infraestructura (WAN / Balanceador / SIEM) y tiene inmunidad total contra bloqueos."
+    # REGLA CRÍTICA DE SEGURIDAD 2: Inmunidad total para Cloudflare, Redes Locales/VPN e Infraestructura Propia
+    block_prot = get_ip_block_protection(ip_str)
+    if block_prot['protected']:
+        msg = block_prot['reason']
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
             return JsonResponse({'status': 'error', 'message': msg}, status=400)
         messages.error(request, msg)
-        return redirect('mitigation:candidates')
+        referer = request.META.get('HTTP_REFERER')
+        return redirect(referer) if referer else redirect('mitigation:candidates')
+
+    if IpReputation.objects.filter(client_ip=ip_str, status='WHITELISTED').exists():
+        msg = f"La IP {ip_str} está en Lista Blanca (WHITELISTED) y tiene inmunidad contra bloqueos."
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return JsonResponse({'status': 'error', 'message': msg}, status=400)
+        messages.error(request, msg)
+        referer = request.META.get('HTTP_REFERER')
+        return redirect(referer) if referer else redirect('mitigation:candidates')
 
     duration_hours = int(request.POST.get('duration_hours', 24))
 
@@ -710,22 +753,16 @@ def manual_ban_ip_view(request):
             if not reason:
                 reason = f"Bloqueo directo por operador desde inspección de petición #{log_obj.id} ({log_obj.http_method} {log_obj.uri} -> HTTP {log_obj.status_code})."
 
-    if not ip_str:
-        msg = "No se especificó una dirección IP válida para bloquear."
+    block_prot = get_ip_block_protection(ip_str)
+    if block_prot['protected']:
+        msg = block_prot['reason']
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
             return JsonResponse({'status': 'error', 'message': msg}, status=400)
         messages.error(request, msg)
         return redirect(request.META.get('HTTP_REFERER') or 'mitigation:active_bans')
 
-    if is_cloudflare_ip(ip_str):
-        msg = f"La IP {ip_str} pertenece a los rangos oficiales de Cloudflare y está estrictamente protegida contra bloqueos."
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-            return JsonResponse({'status': 'error', 'message': msg}, status=400)
-        messages.error(request, msg)
-        return redirect(request.META.get('HTTP_REFERER') or 'mitigation:active_bans')
-
-    if is_own_infrastructure_ip(ip_str):
-        msg = f"La IP {ip_str} pertenece a su propia infraestructura (WAN / Balanceador / SIEM) y tiene inmunidad total contra bloqueos."
+    if IpReputation.objects.filter(client_ip=ip_str, status='WHITELISTED').exists():
+        msg = f"La IP {ip_str} está en Lista Blanca (WHITELISTED) y tiene inmunidad contra bloqueos."
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
             return JsonResponse({'status': 'error', 'message': msg}, status=400)
         messages.error(request, msg)
@@ -1221,8 +1258,8 @@ def api_node_sync_bans(request):
     # Expirar automáticamente bloqueos vencidos antes de enviar la lista al bouncer
     ActiveBan.objects.filter(is_active=True, expires_at__isnull=False, expires_at__lte=timezone.now()).update(is_active=False)
     active_bans = ActiveBan.objects.filter(is_active=True)
-    # Filtro de seguridad absoluto: bajo ninguna circunstancia sincronizar una IP de Cloudflare ni de la propia infraestructura
-    ban_ips = [b.client_ip for b in active_bans if not is_cloudflare_ip(b.client_ip) and not is_own_infrastructure_ip(b.client_ip)]
+    # Filtro de seguridad absoluto: jamás sincronizar Cloudflare, redes locales/VPN ni infraestructura propia
+    ban_ips = [b.client_ip for b in active_bans if not get_ip_block_protection(b.client_ip)['protected']]
     protected_ips = sorted(get_own_public_wan_ips() | get_own_internal_infra_ips())
 
     # Confirmar sincronización para este nodo en cada bloqueo activo

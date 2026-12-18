@@ -72,7 +72,7 @@
         name="ip"
         value="{{ filter_ip }}"
         class="form-input"
-        placeholder="Filtrar por IP (ej. 192.168.2.87)"
+        placeholder="Filtrar por IP (ej. 203.0.113.10)"
         style="max-width: 210px; font-size: 0.78rem; padding: 0.4rem 0.65rem;"
       >
       <select name="rule" class="form-input" style="max-width: 260px; font-size: 0.78rem; padding: 0.4rem 0.65rem;">
@@ -120,7 +120,7 @@
             <div style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
               <strong style="color: var(--text-main); font-size: 0.92rem; font-family: var(--font-mono);">{{ c.client_ip }}</strong>
               {% if c.is_local_ip %}
-                <span style="background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);">🏠 RED LOCAL (LAN)</span>
+                <span style="background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);" title="Red local, VPN o infraestructura interna protegida (bloqueo inhabilitado)">🏠 RED LOCAL / VPN</span>
               {% elif c.is_cloudflare %}
                 <span style="background: rgba(243, 128, 32, 0.18); color: #f6821f; border: 1px solid rgba(243, 128, 32, 0.55); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);" title="Cloudflare Edge: {{ c.cloudflare_ip|default:c.client_ip }}">☁️ VÍA CLOUDFLARE</span>
               {% else %}
@@ -199,7 +199,11 @@
                 📜 Reportes
               </a>
               {% if user_perms.can_block_ips and not c.is_currently_banned %}
-                {% if not c.is_cloudflare or c.real_client_ip %}
+                {% if c.block_disabled %}
+                <button type="button" class="btn btn-dim" disabled style="opacity: 0.55; cursor: not-allowed; padding: 0.3rem 0.65rem; font-size: 0.74rem;" title="{{ c.block_disabled_reason|default:'IP protegida contra bloqueos' }}">
+                  {{ c.block_disabled_label|default:"🛡️ IP Protegida" }}
+                </button>
+                {% else %}
                 <form method="POST" action="{% url 'mitigation:approve_candidate' c.id %}" style="display: inline-flex; gap: 0.3rem; align-items: center;" onsubmit="return confirm('¿Seguro que deseas revertir el descarte y bloquear la IP {{ c.real_client_ip|default:c.client_ip }} en todos los proxies?');">
                   {% csrf_token %}
                   {% if c.real_client_ip %}

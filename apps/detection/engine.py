@@ -626,20 +626,60 @@ def _is_valid_ip(ip_candidate):
         return False
 
 
+_LOCAL_VPN_V4_NETWORKS = (
+    ipaddress.ip_network('10.0.0.0/8'),       # RFC 1918 LAN / VPN corporativa (FortiGate, OpenVPN, IPsec)
+    ipaddress.ip_network('172.16.0.0/12'),    # RFC 1918 LAN / Contenedores / VPN
+    ipaddress.ip_network('192.168.0.0/16'),   # RFC 1918 LAN interna
+    ipaddress.ip_network('100.64.0.0/10'),    # RFC 6598 Shared / CGNAT / Tailscale / WireGuard / VPN
+    ipaddress.ip_network('127.0.0.0/8'),      # Loopback IPv4
+    ipaddress.ip_network('169.254.0.0/16'),   # Link-Local / APIPA / Cloud metadata
+    ipaddress.ip_network('0.0.0.0/8'),        # Unspecified / red local
+    ipaddress.ip_network('224.0.0.0/4'),      # Multicast IPv4
+    ipaddress.ip_network('240.0.0.0/4'),      # Reservado IPv4
+)
+
+_LOCAL_VPN_V6_NETWORKS = (
+    ipaddress.ip_network('::1/128'),          # Loopback IPv6
+    ipaddress.ip_network('::/128'),           # Unspecified IPv6
+    ipaddress.ip_network('fc00::/7'),         # RFC 4193 Unique Local Address (ULA / LAN / VPN IPv6)
+    ipaddress.ip_network('fe80::/10'),        # RFC 4291 Link-Local IPv6
+    ipaddress.ip_network('ff00::/8'),         # Multicast IPv6
+)
+
+
+def _clean_ip_token(ip_str):
+    if not ip_str:
+        return ''
+    s = str(ip_str).strip()
+    if s.startswith('[') and ']' in s:
+        s = s[1:s.index(']')]
+    if '%' in s:
+        s = s.split('%', 1)[0]
+    return s.strip()
+
+
 def is_private_local_ip(ip_str):
-    """Detecta si una dirección IP pertenece a rangos locales o RFC 1918 privados."""
+    """
+    Detecta si una dirección IP pertenece a rangos locales, privados o de VPN/infraestructura interna:
+    - RFC 1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) — LAN y VPN corporativas
+    - RFC 6598 Shared/CGNAT/VPN (100.64.0.0/10 — Tailscale, WireGuard, VPNs privadas)
+    - Loopback (127.0.0.0/8, ::1), Link-Local (169.254.0.0/16, fe80::/10)
+    - IPv6 ULA (fc00::/7), Reservadas, Multicast, Unspecified e IPv4-mapeadas (::ffff:...)
+    """
     if not ip_str:
         return False
-    s = str(ip_str).strip()
-    if s.startswith(('127.', '10.', '192.168.', '169.254.', '::1')) or s in ('localhost', '-'):
+    s = _clean_ip_token(ip_str)
+    if not s or s.lower() in ('localhost', '-', 'unknown'):
         return True
-    if s.startswith('172.'):
-        parts = s.split('.')
-        if len(parts) >= 2 and parts[1].isdigit():
-            sec = int(parts[1])
-            if 16 <= sec <= 31:
-                return True
-    return False
+    try:
+        ip_obj = ipaddress.ip_address(s)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            return any(ip_obj in net for net in _LOCAL_VPN_V4_NETWORKS)
+        return any(ip_obj in net for net in _LOCAL_VPN_V6_NETWORKS)
+    except ValueError:
+        return False
 
 
 # ==============================================================================
@@ -789,17 +829,112 @@ def is_own_public_wan_ip(ip_str):
     return str(ip_str).strip() in get_own_public_wan_ips()
 
 
+def _is_in_env_protected_cidrs(ip_str):
+    """Permite proteger subredes CIDR adicionales (ej. VPN pública corporativa) vía MITHRIL_PROTECTED_IPS / MITHRIL_PROTECTED_CIDRS."""
+    raw = ",".join(
+        filter(
+            None,
+            [
+                os.environ.get('MITHRIL_PROTECTED_IPS', ''),
+                os.environ.get('MITHRIL_PROTECTED_CIDRS', ''),
+            ],
+        )
+    )
+    if not raw or '/' not in raw:
+        return False
+    s = _clean_ip_token(ip_str)
+    try:
+        ip_obj = ipaddress.ip_address(s)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+    except ValueError:
+        return False
+    for token in raw.replace(';', ',').split(','):
+        tok = token.strip()
+        if '/' not in tok:
+            continue
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+            if ip_obj.version == net.version and ip_obj in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def is_own_infrastructure_ip(ip_str):
     """
     Verifica dinámicamente si una IP pertenece a la infraestructura crítica propia (WAN Pública propia,
-    Nodos Proxy registrados, Servidores en Lista Blanca o Loopback). Nunca debe ser bloqueada.
+    Nodos Proxy registrados, Servidores en Lista Blanca, CIDRs protegidos por entorno o Loopback).
+    Nunca debe ser bloqueada.
     """
     if not ip_str:
         return False
-    s = str(ip_str).strip()
+    s = _clean_ip_token(ip_str)
+    if not s:
+        return False
     if s in get_own_internal_infra_ips() or is_own_public_wan_ip(s):
         return True
+    if _is_in_env_protected_cidrs(s):
+        return True
     return False
+
+
+def get_ip_block_protection(ip_str):
+    """
+    Evalúa de forma centralizada si una IP tiene el bloqueo estrictamente inhabilitado
+    (sin impedir su detección, auditoría, inspección forense ni descarte).
+    """
+    s = _clean_ip_token(ip_str)
+    if not s or not _is_valid_ip(s):
+        return {
+            'protected': True,
+            'category': 'INVALID',
+            'short_label': '🛡️ IP Inválida',
+            'reason': 'No se especificó una dirección IP válida para bloquear.',
+        }
+    if is_cloudflare_ip(s):
+        return {
+            'protected': True,
+            'category': 'CLOUDFLARE',
+            'short_label': '🛡️ Nodo CF Protegido',
+            'reason': (
+                f"La IP {s} pertenece a los rangos oficiales de Cloudflare y está estrictamente "
+                f"protegida contra bloqueos."
+            ),
+        }
+    if is_private_local_ip(s):
+        return {
+            'protected': True,
+            'category': 'LOCAL_VPN',
+            'short_label': '🛡️ Red Local / VPN Protegida',
+            'reason': (
+                f"La IP {s} pertenece a una red local, VPN o infraestructura interna protegida. "
+                f"Puedes inspeccionar toda la información capturada y descartar el evento, pero el bloqueo está inhabilitado."
+            ),
+        }
+    if is_own_infrastructure_ip(s):
+        return {
+            'protected': True,
+            'category': 'OWN_INFRA',
+            'short_label': '🛡️ Infra Propia Protegida',
+            'reason': (
+                f"La IP {s} pertenece a su propia infraestructura (WAN / Proxy / Balanceador / SIEM / Lista Blanca) "
+                f"y tiene inmunidad total contra bloqueos."
+            ),
+        }
+    return {
+        'protected': False,
+        'category': '',
+        'short_label': '',
+        'reason': '',
+    }
+
+
+def is_non_blockable_ip(ip_str):
+    """Retorna (True, motivo) si la IP NO puede ser bloqueada (Cloudflare, Red Local/VPN o Infra Propia)."""
+    info = get_ip_block_protection(ip_str)
+    return bool(info['protected']), info['reason']
 
 
 ISO_COUNTRY_GEO_MAP = {
@@ -1520,13 +1655,13 @@ def ensure_ban_candidate_for_ip(
         if urgent_escalation:
             event_snap = last_event
             transaction.on_commit(
-                lambda: send_telegram_candidate_alert(
-                    candidate=candidate,
-                    last_event=event_snap,
-                    is_cf=is_cf,
-                    cf_node_ip=cf_node_ip,
-                    country_name=country_name,
-                    node_name=node_name,
+                lambda c=candidate, ev=event_snap, cf=is_cf, cf_ip=cf_node_ip, cn=country_name, nn=node_name: send_telegram_candidate_alert(
+                    candidate=c,
+                    last_event=ev,
+                    is_cf=cf,
+                    cf_node_ip=cf_ip,
+                    country_name=cn,
+                    node_name=nn,
                     force_escalation=True,
                 )
             )
@@ -1535,14 +1670,14 @@ def ensure_ban_candidate_for_ip(
         # (evita alertas fantasma o duplicadas si un lote atómico hace rollback y reintenta)
         event_snap = last_event
         transaction.on_commit(
-            lambda: send_telegram_candidate_alert(
-                candidate=candidate,
-                last_event=event_snap,
-                is_cf=is_cf,
-                cf_node_ip=cf_node_ip,
-                country_name=country_name,
-                node_name=node_name,
-                force_escalation=urgent_escalation,
+            lambda c=candidate, ev=event_snap, cf=is_cf, cf_ip=cf_node_ip, cn=country_name, nn=node_name, esc=urgent_escalation: send_telegram_candidate_alert(
+                candidate=c,
+                last_event=ev,
+                is_cf=cf,
+                cf_node_ip=cf_ip,
+                country_name=cn,
+                node_name=nn,
+                force_escalation=esc,
             )
         )
     return candidate
@@ -1730,15 +1865,33 @@ def _prepare_incoming_log(data, node=None):
     if cf_country_hdr:
         incoming_headers['cf_country'] = cf_country_hdr
 
+    try:
+        raw_status = int(data.get('status_code', 200) or 200)
+    except (TypeError, ValueError):
+        raw_status = 200
+    safe_status = max(0, min(999, raw_status))
+
+    try:
+        raw_bytes = int(data.get('bytes_sent', 0) or 0)
+    except (TypeError, ValueError):
+        raw_bytes = 0
+    safe_bytes = max(0, min(2147483647, raw_bytes))
+
+    try:
+        raw_latency = float(data.get('latency_ms', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        raw_latency = 0.0
+    safe_latency = max(0.0, raw_latency)
+
     log = TrafficLog(
         node=node,
         client_ip=target_client_ip,
         http_method=http_method_val[:10],
         uri=str(data.get('uri', '/') or '/'),
         query_params=str(data.get('query_params', '') or ''),
-        status_code=int(data.get('status_code', 200) or 200),
-        bytes_sent=int(data.get('bytes_sent', 0) or 0),
-        latency_ms=float(data.get('latency_ms', 0.0) or 0.0),
+        status_code=safe_status,
+        bytes_sent=safe_bytes,
+        latency_ms=safe_latency,
         user_agent=ua_val,
         referer=str(data.get('referer', '') or ''),
         country_code=geo['country_code'],
@@ -2038,8 +2191,16 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                 is_5xx_collapse = g_5xx >= 25
 
                 if is_ddos_surge or is_5xx_collapse:
-                    matched_any_rule = True
-                    urgent_escalation = True
+                    top_ip_map = dict(g_top_ips)
+                    offending_top = [(ip_x, cnt_x) for ip_x, cnt_x in g_top_ips if cnt_x >= 5]
+                    is_current_ip_offender = top_ip_map.get(target_client_ip, 0) >= 5
+
+                    # Solo culpar a la IP actual si realmente participa en la ráfaga (>= 5 reqs en ventana),
+                    # evitando marcar a un cliente legítimo ocasional que coincidió con un 503 del backend.
+                    if is_current_ip_offender:
+                        matched_any_rule = True
+                        urgent_escalation = True
+
                     if not _is_in_event_cooldown(ep_key, rule.code, cooldown_sec=60.0):
                         cause_lbl = (
                             f"Colapso 5xx ({g_5xx} errores 5xx / {g_total} reqs en {g_win}s)"
@@ -2047,10 +2208,15 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                             else f"DDoS Multi-IP ({g_total} reqs desde {g_distinct_ips} IPs, {g_5xx} errores 5xx en {g_win}s)"
                         )
                         top_summary = ", ".join(f"{ip_x} ({cnt_x})" for ip_x, cnt_x in g_top_ips)
+                        event_client_ip = (
+                            target_client_ip
+                            if is_current_ip_offender
+                            else (offending_top[0][0] if offending_top else (g_top_ips[0][0] if g_top_ips else target_client_ip))
+                        )
                         event = SecurityEvent.objects.create(
                             node=node,
                             rule=rule,
-                            client_ip=target_client_ip,
+                            client_ip=event_client_ip,
                             severity='CRITICAL',
                             matched_payload=f"{cause_lbl} → {ep_display} | Top IPs: {top_summary}",
                             details={
@@ -2063,12 +2229,17 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                                 'top_attackers': [{'ip': ip_x, 'count': cnt_x} for ip_x, cnt_x in g_top_ips],
                             },
                         )
-                        triggered_events.append(event)
-                        risk_to_add += max(rule.risk_points, 95)
+                        if is_current_ip_offender:
+                            triggered_events.append(event)
+                            risk_to_add += max(rule.risk_points, 95)
 
-                        # Escalar también a las Top 3 IPs externas agresoras del endpoint
-                        for ip_x, cnt_x in g_top_ips[:3]:
-                            if cnt_x >= 5 and ip_x != target_client_ip and not is_cloudflare_ip(ip_x) and not is_own_infrastructure_ip(ip_x):
+                        # Escalar estrictamente a las Top 3 IPs agresoras reales (>= 5 reqs en ventana)
+                        for ip_x, cnt_x in offending_top[:3]:
+                            if (
+                                (not is_current_ip_offender or ip_x != target_client_ip)
+                                and not is_cloudflare_ip(ip_x)
+                                and not is_own_infrastructure_ip(ip_x)
+                            ):
                                 ddos_extra_attackers.append((ip_x, cnt_x, event))
 
                         rps_global = round(g_total / float(g_win), 1)

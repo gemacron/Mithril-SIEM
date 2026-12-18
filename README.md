@@ -44,7 +44,7 @@ A diferencia de los analizadores tradicionales basados en lectura de archivos de
   - Búsqueda histórica sobre el 100% de las peticiones HTTP/HTTPS registradas (`TrafficLog`) filtrando por IP de origen, URI/Host o código de respuesta HTTP, más auditoría de incidentes y exportación directa a **CSV** (`?type=traffic` y `?type=events`).
 - **🛡️ Mitigación Universal con Fail2ban Smart Hybrid Action (`fail2ban`), Kernel (`ipset`) o Modo Monitor (`monitor`):**
   - **Fail2ban Smart Hybrid Action v3 (`--mode fail2ban`, por defecto):** Cuando el operador aprueba un bloqueo en Mithril, el agente delega el bloqueo a Fail2ban (`fail2ban-client set mithril-jail banip <IP>`). La acción híbrida v3 bloquea ataques directos en el Kernel (`ipset` en `INPUT`) y aplica coincidencia 100% exacta delimitada por CRLF (`|0d0a|`) sobre la IP real del cliente (`CF-Connecting-IP` / `X-Real-IP`) únicamente en `INPUT` (sin tocar nunca `OUTPUT`, evitando colisiones de prefijo y cascadas `502 Bad Gateway`), protegiendo dinámicamente rangos de Cloudflare, IPs públicas WAN propias, nodos proxy, gateways y balanceadores internos. **Nunca modifica ni recarga archivos de Nginx.**
-  - **Inmunidad Absoluta de Nodos Cloudflare y Detección de Evasión Directa (`🎯 DIRECTO A IP`):** Distingue el tráfico proxificado (`☁️ CF Edge`) del tráfico que golpea directamente la IP pública del servidor saltándose Cloudflare (`R-DIRECT-IP-ACCESS`), y garantiza que ningún rango de Cloudflare pueda ser bloqueado jamás.
+  - **Inmunidad Absoluta contra Bloqueo para Redes Locales/VPN, Cloudflare e Infraestructura Propia:** Distingue el tráfico proxificado (`☁️ CF Edge`), tráfico interno/VPN (`🏠 RED LOCAL / VPN`) y tráfico directo a la IP pública (`🎯 DIRECTO A IP`). Inhabilita estrictamente el bloqueo en Web, Telegram, APIs y Fail2ban para todos los rangos privados/VPN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`, loopback/link-local), rangos de Cloudflare y la propia infraestructura, **manteniendo 100% habilitadas la detección, la inspección forense completa y el descarte** tras revisar la evidencia.
   - **Modo Monitor Pasivo (`--mode monitor`):** Monitoreo 100% pasivo que registra todo el tráfico y alertas sin ejecutar ningún comando sobre el firewall del servidor.
   - **Autoban Human-in-the-Loop y Auditoría de Descartados (`/mitigation/dismissed/`):** Cola de decisión para aprobar o descartar bloqueos en un clic, más historial dedicado y filtrable de candidatos descartados (Panel Web y Telegram) con snapshots permanentes para entrenamiento IA/ML, exportación CSV e inspección forense completa.
 - **🔐 Seguridad Blindada y Alertas en Tiempo Real:**
@@ -69,8 +69,8 @@ A diferencia de los analizadores tradicionales basados en lectura de archivos de
 │           RECEPTOR UNIVERSAL & MOTOR DE DETECCIÓN MITHRIL              │
 │  - Parser Multi-Formato + Deduplicación en ventana móvil (1.5s)        │
 │  - Normalización Anti-Evasión (Doble URL-Decode + Strip /**/)          │
-│  - Evaluación de 11 Reglas Universales + Detección Directo a IP        │
-│  - Inmunidad garantizada para todos los rangos CIDR de Cloudflare      │
+│  - Evaluación de 15 Reglas Universales + Anti-DoS/DDoS + Directo a IP  │
+│  - Inmunidad absoluta: Redes Locales/VPN, Cloudflare e Infra Propia    │
 └──────────────────┬──────────────────────────────────┬──────────────────┘
                    │                                  │
     (Persistencia TrafficLog & Event)       (Streaming WebSocket / UI)
@@ -84,10 +84,10 @@ A diferencia de los analizadores tradicionales basados en lectura de archivos de
                                                        │ Orden de Bloqueo (Clic Operador)
                                                        ▼
                                      ┌───────────────────────────────────┐
-                                     │   MITHRIL BOUNCER + FAIL2BAN      │
+                                     │   MITHRIL BOUNCER + FAIL2BAN v3   │
                                      │  fail2ban-client set mithril-jail │
-                                     │  ├─ Capa 1: Kernel ipset/iptables │
-                                     │  └─ Capa 2: Cloudflare API (Opt.) │
+                                     │  ├─ Capa 1: Kernel ipset (INPUT)  │
+                                     │  └─ Capa 2: Exact-CRLF Real-IP    │
                                      │  * Cero recargas en Nginx         │
                                      └───────────────────────────────────┘
 ```
@@ -96,7 +96,7 @@ A diferencia de los analizadores tradicionales basados en lectura de archivos de
 
 ## 🧠 Reglas de Detección y Heurística Preconfiguradas
 
-Al iniciar el contenedor `mithril-web`, el sistema configura automáticamente 13 reglas universales que pueden personalizarse o ampliarse desde **`http://<IP_MITHRIL>:9900/detection/rules/`**:
+Al iniciar el contenedor `mithril-web`, el sistema configura automáticamente 15 reglas universales que pueden personalizarse o ampliarse desde **`http://<IP_MITHRIL>:9900/detection/rules/`**:
 
 | Código | Nombre de la Regla / Heurística | Severidad | Umbral por Defecto | Acción |
 | :--- | :--- | :---: | :---: | :---: |
@@ -111,7 +111,9 @@ Al iniciar el contenedor `mithril-web`, el sistema configura automáticamente 13
 | `R-BAD-USER-AGENT` | Escáneres de Vulnerabilidades (`sqlmap`, `nikto`, `nuclei`, `nmap`, `gobuster`, `ffuf`) | `CRITICAL` | 1 hit / 60s | Candidato Bloqueo |
 | `R-SCAN-404-BRUTE` | Heurística de Enumeración de Directorios (`404 Not Found` en rutas distintas) | `HIGH` | 40 rutas distintas / 60s | Candidato Bloqueo |
 | `R-AUTH-BRUTE-401` | Heurística de Fuerza Bruta de Autenticación (`401`/`403` repetidos en logins/tokens) | `HIGH` | 15 hits / 60s | Candidato Bloqueo |
-| `R-HTTP-FLOOD-DOS` | Heurística de Inundación HTTP / Denegación de Servicio (DoS Capa 7) | `CRITICAL` | 300 reqs / 60s | Candidato Bloqueo |
+| `R-HTTP-FLOOD-DOS` | Heurística de Inundación HTTP / Denegación de Servicio (DoS Capa 7, 10s + 60s) | `CRITICAL` | 300 reqs / 60s | Candidato Bloqueo |
+| `R-ENDPOINT-DOS-BURST` | Ráfaga DoS Concentrada contra un Mismo Endpoint (ventana corta) | `CRITICAL` | 30 reqs / 10s | Candidato + Alerta |
+| `R-DDOS-ENDPOINT-SURGE` | Inundación DDoS Multi-IP o Colapso 5xx por Endpoint (atribución solo a agresores) | `CRITICAL` | 80 reqs / 15s | Candidato + Emergencia |
 | `R-DIRECT-IP-ACCESS` | Acceso Directo a IP Pública (Host IP cruda o vacío evadiendo Cloudflare/DNS) | `HIGH` | 1 hit / 60s | Candidato Bloqueo |
 
 ---

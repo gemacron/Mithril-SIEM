@@ -237,7 +237,24 @@ def edit_telegram_message(bot_token, chat_id, message_id, html_text, reply_marku
     return False
 
 
-def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_btn=True, include_back_btn=False):
+def _resolve_candidate_block_protection(candidate, last_event=None):
+    """
+    Evalúa de forma segura (sin import circular) si un candidato tiene el bloqueo inhabilitado
+    (Red Local / VPN, Infraestructura Propia o Cloudflare Edge sin IP real).
+    """
+    try:
+        from apps.detection.engine import extract_log_ip_meta, get_ip_block_protection
+        ev = last_event or getattr(candidate, 'trigger_event', None)
+        ev_details = ev.details if (ev and isinstance(ev.details, dict)) else {}
+        ip_raw = str(getattr(candidate, 'client_ip', '') or '').strip()
+        meta = extract_log_ip_meta(ip_raw, ev_details)
+        eff_ip = meta.get('real_client_ip') or ip_raw
+        return get_ip_block_protection(eff_ip)
+    except Exception:
+        return {'protected': False, 'category': '', 'short_label': '', 'reason': ''}
+
+
+def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_btn=True, include_back_btn=False, allow_block=True):
     """Construye los botones interactivos compactos (óptimos para celular y PC)."""
     rows = []
     if can_manage_bans:
@@ -248,11 +265,12 @@ def build_candidate_keyboard(candidate_id, can_manage_bans=True, include_info_bt
             row1.append({'text': '⬅️ Resumen', 'callback_data': f'cand:summary:{candidate_id}'})
         row1.append({'text': '🗑️ Descartar', 'callback_data': f'cand:dismiss:{candidate_id}'})
         rows.append(row1)
-        rows.append([
-            {'text': '🛑 24h', 'callback_data': f'cand:ban:{candidate_id}:24'},
-            {'text': '🛑 7 días', 'callback_data': f'cand:ban:{candidate_id}:168'},
-            {'text': '⛔ Permanente', 'callback_data': f'cand:ban:{candidate_id}:0'},
-        ])
+        if allow_block:
+            rows.append([
+                {'text': '🛑 24h', 'callback_data': f'cand:ban:{candidate_id}:24'},
+                {'text': '🛑 7 días', 'callback_data': f'cand:ban:{candidate_id}:168'},
+                {'text': '⛔ Permanente', 'callback_data': f'cand:ban:{candidate_id}:0'},
+            ])
     elif include_info_btn:
         rows.append([
             {'text': '🔎 Ver Detalle', 'callback_data': f'cand:info:{candidate_id}'},
@@ -325,9 +343,17 @@ def build_candidate_alert_html(candidate, last_event=None, is_cf=False, cf_node_
     if matched_payload:
         lines.append(f"🔍 <b>Evidencia:</b> <code>{html.escape(str(matched_payload)[:220])}</code>")
 
+    block_prot = _resolve_candidate_block_protection(candidate, last_event=ev)
+    if block_prot['protected']:
+        prot_title = block_prot['short_label'].replace('🛡️ ', '') or 'IP Protegida'
+        lines.append(f"🛡️ <b>{html.escape(prot_title)}:</b> Bloqueo inhabilitado (solo inspección forense y descarte).")
+        action_prompt = "Usa Ver Detalle o Descartar abajo:"
+    else:
+        action_prompt = "Selecciona una acción abajo:"
+
     lines.extend([
         "━━━━━━━━━━━━━━━━━━━━━━",
-        f"⏱️ <i>{html.escape(ts_str)}</i> · Selecciona una acción abajo:",
+        f"⏱️ <i>{html.escape(ts_str)}</i> · {action_prompt}",
     ])
     html_text = "\n".join(lines)
     plain_text = (
@@ -715,6 +741,9 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
             force_escalation=force_escalation,
         )
 
+        block_prot = _resolve_candidate_block_protection(candidate, last_event=last_event)
+        allow_block = not bool(block_prot['protected'])
+
         active_recipients = list(TelegramRecipient.objects.filter(is_active=True))
         targets = []
         for rec in active_recipients:
@@ -724,6 +753,7 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
                     markup = build_candidate_keyboard(
                         candidate_id=candidate.id,
                         can_manage_bans=bool(getattr(rec, 'can_manage_bans', True)),
+                        allow_block=allow_block,
                     )
                 targets.append({
                     'recipient_id': rec.id,
@@ -736,7 +766,7 @@ def send_telegram_candidate_alert(candidate, last_event=None, is_cf=False, cf_no
         if not targets and not active_recipients:
             env_chats = [c.strip() for c in os.getenv('TELEGRAM_CHAT_ID', '').replace(';', ',').split(',') if c.strip()]
             for cid in env_chats:
-                markup = build_candidate_keyboard(candidate.id, can_manage_bans=True) if interactive else None
+                markup = build_candidate_keyboard(candidate.id, can_manage_bans=True, allow_block=allow_block) if interactive else None
                 targets.append({'recipient_id': None, 'name': cid, 'chat_id': cid, 'thread_id': '', 'reply_markup': markup})
 
         if not targets:

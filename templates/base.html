@@ -152,7 +152,7 @@
 
         <!-- 4. Acción Táctica de Bloqueo Directo -->
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border-dim);">
-          <span style="font-size: 0.76rem; color: var(--text-dim);">
+          <span id="logInspFooterHint" style="font-size: 0.76rem; color: var(--text-dim);">
             Acción directa de mitigación sobre la IP del cliente en todos los proxies conectados:
           </span>
           {% if user_perms.can_block_ips %}
@@ -160,7 +160,7 @@
             <input type="hidden" name="csrfmiddlewaretoken" value="{{ csrf_token }}">
             <input type="hidden" id="logInspBanTargetIp" name="client_ip" value="">
             <input type="hidden" id="logInspBanLogId" name="log_id" value="">
-            <select name="duration_hours" class="form-input" style="padding: 0.35rem 0.6rem; font-size: 0.78rem; width: auto;">
+            <select id="logInspBanDurationSelect" name="duration_hours" class="form-input" style="padding: 0.35rem 0.6rem; font-size: 0.78rem; width: auto;">
               <option value="24">Bloquear 24 Horas</option>
               <option value="1">Bloquear 1 Hora</option>
               <option value="168">Bloquear 7 Días</option>
@@ -322,7 +322,7 @@
 
         <!-- 5. Pie de Decisión Directa del Operador -->
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border-dim);">
-          <span style="font-size: 0.76rem; color: var(--text-dim);">
+          <span id="inspFooterHint" style="font-size: 0.76rem; color: var(--text-dim); max-width: 540px;">
             Revisa el payload y las cabeceras antes de aplicar el bloqueo en los proxies Nginx.
           </span>
           <div style="display: flex; gap: 0.6rem; align-items: center;">
@@ -451,19 +451,39 @@
             }
           }
           const approveBtn = document.querySelector('#inspApproveForm button[type="submit"]');
+          const approveDurationSel = document.querySelector('#inspApproveForm select[name="duration_hours"]');
+          const dismissFormEl = document.getElementById('inspDismissForm');
+          const footerHintEl = document.getElementById('inspFooterHint');
+          const isBlockDisabled = Boolean(
+            c.block_disabled || c.is_local_ip || c.is_own_public_ip || (c.is_cloudflare && !c.real_client_ip)
+          );
+          if (dismissFormEl) {
+            dismissFormEl.style.display = (c.status === 'DISMISSED') ? 'none' : 'inline-flex';
+          }
           if (approveBtn) {
-            if (c.is_cloudflare && !c.real_client_ip) {
+            if (isBlockDisabled) {
               approveBtn.disabled = true;
-              approveBtn.style.opacity = '0.5';
+              approveBtn.style.opacity = '0.55';
               approveBtn.style.cursor = 'not-allowed';
-              approveBtn.textContent = '🛡️ Nodo CF Protegido';
-              approveBtn.title = 'Las IPs de Cloudflare están protegidas y no pueden ser bloqueadas';
+              approveBtn.textContent = c.block_disabled_label || (c.is_local_ip ? '🛡️ Red Local / VPN Protegida' : '🛡️ IP Protegida');
+              approveBtn.title = c.block_disabled_reason || 'Esta IP está protegida y no puede ser bloqueada.';
+              if (approveDurationSel) approveDurationSel.style.display = 'none';
+              if (targetIpSelect) targetIpSelect.style.display = 'none';
+              if (footerHintEl) {
+                footerHintEl.style.color = '#34d399';
+                footerHintEl.textContent = '🛡️ ' + (c.block_disabled_reason || 'Bloqueo inhabilitado para esta IP protegida; puedes revisar la evidencia completa y descartar el evento.');
+              }
             } else {
               approveBtn.disabled = false;
               approveBtn.style.opacity = '1';
               approveBtn.style.cursor = 'pointer';
               approveBtn.textContent = '🛑 Aprobar Bloqueo';
               approveBtn.title = '';
+              if (approveDurationSel) approveDurationSel.style.display = 'inline-block';
+              if (footerHintEl) {
+                footerHintEl.style.color = 'var(--text-dim)';
+                footerHintEl.textContent = 'Revisa el payload y las cabeceras antes de aplicar el bloqueo en los proxies Nginx.';
+              }
             }
           }
           document.getElementById('inspScoreBadge').textContent = `Riesgo: ${c.accumulated_score || 0}/100`;
@@ -573,24 +593,45 @@
           const banIpInput = document.getElementById('logInspBanTargetIp');
           const banLogIdInput = document.getElementById('logInspBanLogId');
           const banBtn = document.getElementById('logInspBanSubmitBtn');
+          const banDurSel = document.getElementById('logInspBanDurationSelect');
+          const logFooterHint = document.getElementById('logInspFooterHint');
+          const logBlockDisabled = Boolean(!targetBanIp || (s && (s.is_protected || s.block_disabled || s.is_local_ip)));
           if (banIpInput) banIpInput.value = targetBanIp || '';
           if (banLogIdInput) banLogIdInput.value = l.id || '';
           if (banBtn) {
-            if (!targetBanIp || (s && s.is_protected)) {
+            if (logBlockDisabled) {
               banBtn.disabled = true;
-              banBtn.style.opacity = '0.5';
+              banBtn.style.opacity = '0.55';
               banBtn.style.cursor = 'not-allowed';
-              banBtn.textContent = '🛡️ IP Protegida (Inmune)';
+              banBtn.textContent = (s && s.block_disabled_label) ? s.block_disabled_label : '🛡️ IP Protegida (Inmune)';
+              banBtn.title = (s && s.block_disabled_reason) ? s.block_disabled_reason : 'Esta IP está protegida contra bloqueos.';
+              if (banDurSel) banDurSel.style.display = 'none';
+              if (logFooterHint) {
+                logFooterHint.style.color = '#34d399';
+                logFooterHint.textContent = '🛡️ ' + ((s && s.block_disabled_reason) ? s.block_disabled_reason : 'Bloqueo inhabilitado para esta IP protegida (solo inspección).');
+              }
             } else if (s && s.reputation_status === 'BANNED') {
               banBtn.disabled = false;
               banBtn.style.opacity = '1';
               banBtn.style.cursor = 'pointer';
               banBtn.textContent = '🛑 Actualizar Bloqueo (' + targetBanIp + ')';
+              banBtn.title = '';
+              if (banDurSel) banDurSel.style.display = 'inline-block';
+              if (logFooterHint) {
+                logFooterHint.style.color = 'var(--text-dim)';
+                logFooterHint.textContent = 'Acción directa de mitigación sobre la IP del cliente en todos los proxies conectados:';
+              }
             } else {
               banBtn.disabled = false;
               banBtn.style.opacity = '1';
               banBtn.style.cursor = 'pointer';
               banBtn.textContent = '🛑 Bloquear IP (' + targetBanIp + ')';
+              banBtn.title = '';
+              if (banDurSel) banDurSel.style.display = 'inline-block';
+              if (logFooterHint) {
+                logFooterHint.style.color = 'var(--text-dim)';
+                logFooterHint.textContent = 'Acción directa de mitigación sobre la IP del cliente en todos los proxies conectados:';
+              }
             }
           }
 

@@ -24,7 +24,9 @@ from .engine import (
     get_cloudflare_sync_status,
     extract_log_ip_meta,
     is_cloudflare_ip,
+    is_private_local_ip,
     is_own_infrastructure_ip,
+    get_ip_block_protection,
     get_node_live_rps,
 )
 from apps.mitigation.models import IpReputation
@@ -329,11 +331,18 @@ def log_inspect_api_view(request, log_id):
     connection_ip = headers.get('connection_ip') or log.client_ip
     real_ip = meta['real_client_ip'] or (log.client_ip if not meta['is_cloudflare'] else '')
     target_ban_ip = real_ip or (log.client_ip if not is_cloudflare_ip(log.client_ip) else '')
-    is_protected = bool(
-        not target_ban_ip
-        or is_cloudflare_ip(target_ban_ip)
-        or is_own_infrastructure_ip(target_ban_ip)
-        or (reputation and reputation.status == 'WHITELISTED')
+    block_prot = get_ip_block_protection(target_ban_ip) if target_ban_ip else get_ip_block_protection(log.client_ip)
+    is_whitelisted = bool(reputation and reputation.status == 'WHITELISTED')
+    is_protected = bool(not target_ban_ip or block_prot['protected'] or is_whitelisted)
+    block_disabled_label = (
+        block_prot['short_label']
+        if block_prot['protected']
+        else ('🛡️ IP en Lista Blanca' if is_whitelisted else '')
+    )
+    block_disabled_reason = (
+        block_prot['reason']
+        if block_prot['protected']
+        else ('La IP está marcada en Lista Blanca (WHITELISTED) y no puede bloquearse.' if is_whitelisted else '')
     )
 
     full_path = f"{log.uri}?{log.query_params}" if log.query_params else log.uri
@@ -385,6 +394,11 @@ def log_inspect_api_view(request, log_id):
             'total_violations': reputation.total_violations if reputation else 0,
             'target_ban_ip': target_ban_ip,
             'is_protected': is_protected,
+            'is_local_ip': is_private_local_ip(target_ban_ip or log.client_ip),
+            'block_disabled': is_protected,
+            'block_disabled_category': block_prot['category'] if block_prot['protected'] else ('WHITELISTED' if is_whitelisted else ''),
+            'block_disabled_label': block_disabled_label,
+            'block_disabled_reason': block_disabled_reason,
             'events': events_data,
         }
     })

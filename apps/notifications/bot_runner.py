@@ -14,6 +14,7 @@ from apps.detection.models import TrafficLog, SecurityEvent
 from apps.detection.engine import (
     is_cloudflare_ip,
     is_own_infrastructure_ip,
+    get_ip_block_protection,
     extract_log_ip_meta,
     invalidate_reputation_cache,
     resolve_geoip,
@@ -31,6 +32,7 @@ from .services import (
     build_candidate_alert_html,
     build_candidate_keyboard,
     build_revoke_keyboard,
+    _resolve_candidate_block_protection,
     record_discovered_chat_from_update,
     sync_candidate_telegram_messages,
 )
@@ -236,9 +238,18 @@ def _build_forensic_dossier_html(candidate):
                 f"• <code>{ts}</code> <code>{html.escape(lg.http_method)} {lg.status_code} {html.escape(path)}</code>"
             )
 
+    block_prot = _resolve_candidate_block_protection(candidate)
+    if block_prot['protected']:
+        prot_title = block_prot['short_label'].replace('🛡️ ', '') or 'IP Protegida'
+        lines.append(f"\n🛡️ <b>{html.escape(prot_title)}:</b> Bloqueo inhabilitado (solo inspección forense y descarte).")
+
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
     if candidate.status == 'PENDING':
-        lines.append("👇 Decide abajo o vuelve al resumen:")
+        lines.append(
+            "👇 Puedes descartar el evento o volver al resumen:"
+            if block_prot['protected']
+            else "👇 Decide abajo o vuelve al resumen:"
+        )
     return "\n".join(lines)[:3950]
 
 
@@ -690,8 +701,15 @@ def _handle_callback_query(bot_token, cq):
             return
 
         dossier_html = _build_forensic_dossier_html(candidate)
+        allow_block = not bool(_resolve_candidate_block_protection(candidate)['protected'])
         markup = (
-            build_candidate_keyboard(candidate.id, can_manage_bans=can_manage, include_info_btn=False, include_back_btn=True)
+            build_candidate_keyboard(
+                candidate.id,
+                can_manage_bans=can_manage,
+                include_info_btn=False,
+                include_back_btn=True,
+                allow_block=allow_block,
+            )
             if candidate.status == 'PENDING'
             else None
         )
@@ -749,7 +767,12 @@ def _handle_callback_query(bot_token, cq):
             country_name=ev_details.get('country_name', ''),
             node_name=ev.node.name if (ev and ev.node) else ev_details.get('node', ''),
         )
-        markup = build_candidate_keyboard(candidate.id, can_manage_bans=can_manage) if candidate.status == 'PENDING' else None
+        allow_block = not bool(_resolve_candidate_block_protection(candidate, last_event=ev)['protected'])
+        markup = (
+            build_candidate_keyboard(candidate.id, can_manage_bans=can_manage, allow_block=allow_block)
+            if candidate.status == 'PENDING'
+            else None
+        )
         if message_id:
             edit_telegram_message(bot_token, chat_id, int(message_id), summary_html, reply_markup=markup)
         _answer_callback_query(bot_token, cq_id, "⬅️ Vista resumida.")
@@ -798,20 +821,22 @@ def _handle_callback_query(bot_token, cq):
             real_ip = meta.get('real_client_ip')
             if real_ip and not is_cloudflare_ip(real_ip):
                 ip_str = real_ip
-            else:
-                _answer_callback_query(
-                    bot_token,
-                    cq_id,
-                    f"🛡️ Protección activa: {ip_str} pertenece a Cloudflare y no puede bloquearse.",
-                    show_alert=True,
-                )
-                return
 
-        if is_own_infrastructure_ip(ip_str):
+        block_prot = get_ip_block_protection(ip_str)
+        if block_prot['protected']:
             _answer_callback_query(
                 bot_token,
                 cq_id,
-                f"🛡️ Protección activa: {ip_str} pertenece a tu propia infraestructura.",
+                f"🛡️ Bloqueo inhabilitado: {block_prot['reason']}"[:195],
+                show_alert=True,
+            )
+            return
+
+        if IpReputation.objects.filter(client_ip=ip_str, status='WHITELISTED').exists():
+            _answer_callback_query(
+                bot_token,
+                cq_id,
+                f"🛡️ Protección activa: {ip_str} está en Lista Blanca y no puede bloquearse.",
                 show_alert=True,
             )
             return
@@ -1260,7 +1285,8 @@ def _handle_command_message(bot_token, msg):
                 country_name=ev_details.get('country_name', ''),
                 node_name=ev.node.name if (ev and ev.node) else ev_details.get('node', ''),
             )
-            markup = build_candidate_keyboard(cand.id, can_manage_bans=can_manage)
+            allow_block = not bool(_resolve_candidate_block_protection(cand, last_event=ev)['protected'])
+            markup = build_candidate_keyboard(cand.id, can_manage_bans=can_manage, allow_block=allow_block)
             ok, _, msg_id = _post_telegram_message(
                 bot_token, chat_id, html_t, plain_t, thread_id=thread_id, reply_markup=markup
             )

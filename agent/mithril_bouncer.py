@@ -840,16 +840,57 @@ def is_protected_infra_ip(ip_s: str) -> bool:
         return (s in _OWN_PROTECTED_WAN_IPS) or (s in _SIEM_PROTECTED_IPS)
 
 
-def is_immune_ip(ip_s: str) -> bool:
+_LOCAL_VPN_V4_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),       # RFC 1918 LAN / VPN corporativa (FortiGate, OpenVPN, IPsec)
+    ipaddress.ip_network("172.16.0.0/12"),    # RFC 1918 LAN / Contenedores / VPN
+    ipaddress.ip_network("192.168.0.0/16"),   # RFC 1918 LAN interna
+    ipaddress.ip_network("100.64.0.0/10"),    # RFC 6598 Shared / CGNAT / Tailscale / WireGuard / VPN
+    ipaddress.ip_network("127.0.0.0/8"),      # Loopback IPv4
+    ipaddress.ip_network("169.254.0.0/16"),   # Link-Local / APIPA
+    ipaddress.ip_network("0.0.0.0/8"),        # Unspecified
+    ipaddress.ip_network("224.0.0.0/4"),      # Multicast IPv4
+    ipaddress.ip_network("240.0.0.0/4"),      # Reservado IPv4
+)
+
+_LOCAL_VPN_V6_NETS = (
+    ipaddress.ip_network("::1/128"),          # Loopback IPv6
+    ipaddress.ip_network("::/128"),           # Unspecified IPv6
+    ipaddress.ip_network("fc00::/7"),         # RFC 4193 Unique Local Address (ULA / LAN / VPN IPv6)
+    ipaddress.ip_network("fe80::/10"),        # RFC 4291 Link-Local IPv6
+    ipaddress.ip_network("ff00::/8"),         # Multicast IPv6
+)
+
+
+def is_private_or_vpn_ip(ip_s: str) -> bool:
     """
-    Inmunidad absoluta para Fail2ban/ipset/iptables:
-    Jamás bloquea rangos oficiales de Cloudflare (IPv4/IPv6), IPs públicas WAN propias/otros proxies,
-    el servidor Mithril SIEM, gateways ni balanceadores internos.
+    True si la IP pertenece a rangos locales, privados, VPN o infraestructura interna
+    (RFC 1918, RFC 6598 CGNAT/VPN 100.64.0.0/10, loopback, link-local, IPv6 ULA, multicast/reservadas).
     """
     canon = normalize_ip(ip_s)
     if not canon:
         return True
-    return is_cf_ip(canon) or is_protected_infra_ip(canon)
+    try:
+        ip_obj = ipaddress.ip_address(canon)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            return any(ip_obj in net for net in _LOCAL_VPN_V4_NETS)
+        return any(ip_obj in net for net in _LOCAL_VPN_V6_NETS)
+    except ValueError:
+        return True
+
+
+def is_immune_ip(ip_s: str) -> bool:
+    """
+    Inmunidad absoluta para Fail2ban/ipset/iptables:
+    Jamás bloquea rangos oficiales de Cloudflare (IPv4/IPv6), redes locales/VPN privadas
+    (RFC 1918, RFC 6598 100.64.0.0/10, loopback, link-local, IPv6 ULA), IPs públicas WAN
+    propias/otros proxies, el servidor Mithril SIEM, gateways ni balanceadores internos.
+    """
+    canon = normalize_ip(ip_s)
+    if not canon:
+        return True
+    return is_cf_ip(canon) or is_private_or_vpn_ip(canon) or is_protected_infra_ip(canon)
 
 def is_local_balancer_ip(ip_s):
     return ip_s.startswith(("127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31."))

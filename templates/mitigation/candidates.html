@@ -40,7 +40,7 @@
             <div style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
               <strong style="color: var(--text-main); font-size: 0.95rem; font-family: var(--font-mono);">{{ c.client_ip }}</strong>
               {% if c.is_local_ip %}
-                <span style="background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);" title="Equipo de la Red Interna (LAN). Verifica antes de bloquear.">🏠 RED LOCAL (LAN)</span>
+                <span style="background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);" title="Equipo de red local, VPN o infraestructura interna protegida. El bloqueo está inhabilitado; puedes inspeccionar la evidencia antes de descartar.">🏠 RED LOCAL / VPN</span>
               {% elif c.is_cloudflare %}
                 <span style="background: rgba(243, 128, 32, 0.18); color: #f6821f; border: 1px solid rgba(243, 128, 32, 0.55); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 4px; font-family: var(--font-mono);" title="Tráfico externo proxificado por Cloudflare Edge ({{ c.cloudflare_ip|default:c.client_ip }})">☁️ VÍA CLOUDFLARE</span>
               {% else %}
@@ -100,35 +100,35 @@
               </button>
 
               {% if user_perms.can_block_ips %}
-              <form method="POST" action="{% url 'mitigation:approve_candidate' c.id %}" style="display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap;">
-                {% csrf_token %}
-                {% if c.real_client_ip %}
-                <input type="hidden" name="target_ip" value="{{ c.real_client_ip }}">
-                <span style="font-size: 0.72rem; color: #00e5ff; font-family: var(--font-mono); background: rgba(0, 229, 255, 0.1); border: 1px solid rgba(0, 229, 255, 0.4); padding: 0.2rem 0.45rem; border-radius: 4px;" title="El bloqueo se aplicará exclusivamente sobre la IP Real del cliente">🎯 IP Real: {{ c.real_client_ip }}</span>
-                {% endif %}
-                <select name="duration_hours" class="form-input" style="padding: 0.25rem 0.5rem; font-size: 0.75rem; width: auto; display: inline-block;">
-                  <option value="24">Bloquear 24 Horas</option>
-                  <option value="1">Bloquear 1 Hora</option>
-                  <option value="168">Bloquear 7 Días</option>
-                  <option value="0">Permanente</option>
-                </select>
-                {% if c.is_cloudflare and not c.real_client_ip %}
-                <button type="button" class="btn btn-dim" disabled style="opacity: 0.5; cursor: not-allowed; padding: 0.35rem 0.75rem;" title="Las IPs de Cloudflare están protegidas y no pueden ser bloqueadas">
-                  🛡️ Nodo Protegido
+                {% if c.block_disabled %}
+                <button type="button" class="btn btn-dim" disabled style="opacity: 0.55; cursor: not-allowed; padding: 0.35rem 0.75rem;" title="{{ c.block_disabled_reason|default:'IP protegida contra bloqueos' }}">
+                  {{ c.block_disabled_label|default:"🛡️ IP Protegida" }}
                 </button>
                 {% else %}
-                <button type="submit" class="btn btn-crimson" style="padding: 0.35rem 0.75rem;">
-                  🛑 Aprobar Bloqueo
-                </button>
+                <form method="POST" action="{% url 'mitigation:approve_candidate' c.id %}" style="display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap;">
+                  {% csrf_token %}
+                  {% if c.real_client_ip %}
+                  <input type="hidden" name="target_ip" value="{{ c.real_client_ip }}">
+                  <span style="font-size: 0.72rem; color: #00e5ff; font-family: var(--font-mono); background: rgba(0, 229, 255, 0.1); border: 1px solid rgba(0, 229, 255, 0.4); padding: 0.2rem 0.45rem; border-radius: 4px;" title="El bloqueo se aplicará exclusivamente sobre la IP Real del cliente">🎯 IP Real: {{ c.real_client_ip }}</span>
+                  {% endif %}
+                  <select name="duration_hours" class="form-input" style="padding: 0.25rem 0.5rem; font-size: 0.75rem; width: auto; display: inline-block;">
+                    <option value="24">Bloquear 24 Horas</option>
+                    <option value="1">Bloquear 1 Hora</option>
+                    <option value="168">Bloquear 7 Días</option>
+                    <option value="0">Permanente</option>
+                  </select>
+                  <button type="submit" class="btn btn-crimson" style="padding: 0.35rem 0.75rem;">
+                    🛑 Aprobar Bloqueo
+                  </button>
+                </form>
                 {% endif %}
-              </form>
 
-              <form method="POST" action="{% url 'mitigation:dismiss_candidate' c.id %}">
-                {% csrf_token %}
-                <button type="submit" class="btn btn-dim" style="padding: 0.35rem 0.75rem;">
-                  ✕ Descartar
-                </button>
-              </form>
+                <form method="POST" action="{% url 'mitigation:dismiss_candidate' c.id %}">
+                  {% csrf_token %}
+                  <button type="submit" class="btn btn-dim" style="padding: 0.35rem 0.75rem;">
+                    ✕ Descartar
+                  </button>
+                </form>
               {% else %}
               <span class="badge low" style="padding: 0.3rem 0.6rem;">👁️ Solo Lectura</span>
               {% endif %}
