@@ -65,6 +65,8 @@ _MEM_REQ_WINDOW = {}            # client_ip -> deque[monotonic_ts]
 _MEM_REQ_BURST_10S = {}         # client_ip -> deque[monotonic_ts] (detección rápida de ráfagas en 10s)
 _MEM_ENDPOINT_IP_WINDOW = {}    # (client_ip, endpoint_key) -> deque[monotonic_ts]
 _MEM_ENDPOINT_WRITE_WINDOW = {} # (client_ip, endpoint_key) -> deque[monotonic_ts]
+_MEM_ENDPOINT_ERR_WINDOW = {}   # (client_ip, endpoint_key) -> deque[monotonic_ts]
+_MEM_ENDPOINT_QUERY_WINDOW = {} # (client_ip, endpoint_key) -> deque[(monotonic_ts, query_str)]
 _MEM_ENDPOINT_GLOBAL_WINDOW = {}# endpoint_key -> deque[(monotonic_ts, client_ip, status_code)]
 _MEM_AUTH_FAIL_WINDOW = {}      # client_ip -> deque[monotonic_ts]
 _MEM_404_WINDOW = {}            # client_ip -> deque[(monotonic_ts, uri_path)]
@@ -79,7 +81,8 @@ _BROWSER_UA_RX = re.compile(
 _AUTOMATION_UA_RX = re.compile(
     r'(?:sqlmap|nikto|nmap|gobuster|ffuf|nuclei|dirb|dirbuster|wpscan|hydra|zgrab|masscan|'
     r'acunetix|nessus|burp|curl/|wget/|python-requests|python-urllib|go-http-client|httpx|'
-    r'aiohttp|scrapy|libwww-perl|java/|okhttp|headlesschrome|phantomjs)',
+    r'aiohttp|scrapy|libwww-perl|java/|okhttp|headlesschrome|phantomjs|'
+    r'k6/|wrk\b|apachebench|siege/|hey/|vegeta|locust|jmeter)',
     re.IGNORECASE,
 )
 _HIGH_CONFIDENCE_WEBSHELL_RX = re.compile(
@@ -101,6 +104,14 @@ _DOS_ESCALATION_RULE_CODES = frozenset({
     'R-DDOS-ENDPOINT-SURGE',
 })
 _TELEMETRY_INGEST_SUFFIXES = ('/gelf', '/v1/logs', '/v1/traces', '/v1/metrics', '/envelope')
+_SENSITIVE_DOS_ENDPOINT_RX = re.compile(
+    r'(?i)(?:^|/)(?:login|auth|signin|signup|register|reset|forgot|recover|password|'
+    r'restore|otp|verify|2fa|mfa|token|oauth|wp-login|xmlrpc)(?:/|$|[._-])'
+)
+_MEDIA_PREVIEW_ENDPOINT_RX = re.compile(
+    r'(?i)(?:^|/)(?:preview|previews|thumb|thumbs|thumbnail|thumbnails|avatar|avatars|'
+    r'icon|icons|tile|tiles|image|images|photo|photos)(?:/|$)'
+)
 _STATIC_DOS_SKIP_EXTS = (
     '.ico', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.woff', '.woff2',
     '.ttf', '.eot', '.css', '.js', '.mjs', '.css.map', '.js.map', '.mp4', '.webm', '.pdf',
@@ -136,6 +147,53 @@ def _is_static_or_telemetry_path(pure_path_low: str, status_code: int) -> bool:
 
 def _is_telemetry_accepted_endpoint(pure_path_low: str, status_code: int) -> bool:
     return int(status_code or 0) in (202, 204) and pure_path_low.endswith(_TELEMETRY_INGEST_SUFFIXES)
+
+
+def _compute_endpoint_dos_thresholds(
+    *,
+    base_threshold: int,
+    pure_path_low: str,
+    http_method: str,
+    status_code: int,
+    user_agent: str,
+    distinct_queries: int = 0,
+    is_telemetry_ep: bool = False,
+):
+    """
+    Calcula umbrales adaptativos (total_thr, write_thr, err_thr) para R-ENDPOINT-DOS-BURST
+    en ventana corta (10s), de forma 100% agnóstica a aplicaciones y sin IPs hardcodeadas:
+    - Estricto en endpoints sensibles de autenticación/reseteo (/reset, /login, /otp, etc.).
+    - Estricto en scripts/bots/herramientas de carga (sin navegador estándar) y ante ráfagas 4xx/5xx.
+    - Realista para navegadores humanos con respuestas sanas (2xx/3xx) en llamadas AJAX/ERP y
+      carga paralela de miniaturas/previews con parámetros distintos.
+    """
+    cfg_base = max(25, int(base_threshold or 60))
+    is_write = str(http_method or 'GET').upper() in ('POST', 'PUT', 'PATCH', 'DELETE')
+    is_error = 400 <= int(status_code or 200) <= 599
+    is_browser = _is_standard_browser_ua(user_agent)
+    is_sensitive = bool(_SENSITIVE_DOS_ENDPOINT_RX.search(pure_path_low or ''))
+    is_media_preview = (
+        not is_write
+        and not is_error
+        and bool(_MEDIA_PREVIEW_ENDPOINT_RX.search(pure_path_low or ''))
+    )
+
+    if is_sensitive:
+        return min(cfg_base, 40), 20, 15
+
+    if is_telemetry_ep:
+        return max(cfg_base, 120), max(cfg_base, 100), 25
+
+    if not is_browser:
+        return min(cfg_base, 30), 20, 20
+
+    write_thr = max(cfg_base, 60)
+    err_thr = 25
+    if is_media_preview or (not is_write and not is_error and int(distinct_queries or 0) >= 10):
+        total_thr = max(cfg_base * 2, 150)
+    else:
+        total_thr = max(cfg_base, 80)
+    return total_thr, write_thr, err_thr
 
 
 def _record_and_analyze_endpoint_global(endpoint_key: str, client_ip: str, status_code: int, now_mono: float, window_sec: int):
@@ -261,10 +319,10 @@ def _calibrate_security_rules_once():
             code='R-ENDPOINT-DOS-BURST',
             defaults={
                 'name': 'Heurística Anti-DoS de Martilleo de Endpoint por IP (10s)',
-                'description': 'Detecta en segundos cuando una IP bombardea repetidamente la misma ruta dinámica (ej. /reset, /login, APIs) con ráfagas GET o POST',
+                'description': 'Detecta en segundos cuando una IP bombardea repetidamente la misma ruta dinámica (ej. /reset, /login, APIs) con umbrales adaptativos según navegador, método y errores',
                 'category': 'RATE_LIMIT',
                 'pattern_regex': '',
-                'threshold_count': 25,
+                'threshold_count': 60,
                 'threshold_seconds': 10,
                 'risk_points': 90,
                 'is_active': True,
@@ -289,6 +347,9 @@ def _calibrate_security_rules_once():
             if r.code == 'R-ENV-SCAN' and 'wp-login' not in (r.pattern_regex or ''):
                 r.pattern_regex = ENHANCED_ENV_SCAN_REGEX
                 updated_fields.append('pattern_regex')
+            if r.code == 'R-ENDPOINT-DOS-BURST' and r.threshold_count < 60:
+                r.threshold_count = 60
+                updated_fields.append('threshold_count')
             if r.code in (
                 'R-ENV-SCAN', 'R-SQLI-URL', 'R-PATH-TRAVERSAL', 'R-XSS-PAYLOAD',
                 'R-RCE-CMD', 'R-SSRF-METADATA', 'R-BAD-USER-AGENT', 'R-HTTP-FLOOD-DOS',
@@ -2110,25 +2171,49 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                 ip_ep_key = f"{target_client_ip}|{ep_key}"
                 ep_hits = _record_and_count_window(_MEM_ENDPOINT_IP_WINDOW, ip_ep_key, now_mono, ep_win)
                 is_write_method = log.http_method in ('POST', 'PUT', 'PATCH', 'DELETE')
+                is_error_status = (400 <= int(log.status_code or 200) <= 599)
                 ep_writes = (
                     _record_and_count_window(_MEM_ENDPOINT_WRITE_WINDOW, ip_ep_key, now_mono, ep_win)
                     if is_write_method
                     else 0
                 )
+                ep_errors = (
+                    _record_and_count_window(_MEM_ENDPOINT_ERR_WINDOW, ip_ep_key, now_mono, ep_win)
+                    if is_error_status
+                    else 0
+                )
+                ep_distinct_queries = (
+                    _record_and_count_window(
+                        _MEM_ENDPOINT_QUERY_WINDOW,
+                        ip_ep_key,
+                        now_mono,
+                        ep_win,
+                        value=str(log.query_params or '')[:160],
+                    )
+                    if (not is_write_method and not is_error_status and log.query_params)
+                    else 0
+                )
 
-                base_thr = max(10, int(rule.threshold_count or 25))
-                write_thr = max(8, base_thr // 2)
-                if is_telemetry_ep:
-                    base_thr = max(base_thr, 60)
-                    write_thr = max(write_thr, 45)
+                total_thr, write_thr, err_thr = _compute_endpoint_dos_thresholds(
+                    base_threshold=rule.threshold_count,
+                    pure_path_low=ep_pure_low,
+                    http_method=log.http_method,
+                    status_code=log.status_code,
+                    user_agent=log.user_agent,
+                    distinct_queries=ep_distinct_queries,
+                    is_telemetry_ep=is_telemetry_ep,
+                )
 
+                hit_by_error = is_error_status and ep_errors >= err_thr
                 hit_by_write = is_write_method and ep_writes >= write_thr
-                hit_by_total = ep_hits >= base_thr
-                if hit_by_write or hit_by_total:
+                hit_by_total = ep_hits >= total_thr
+                if hit_by_error or hit_by_write or hit_by_total:
                     matched_any_rule = True
                     urgent_escalation = True
                     if not _is_in_event_cooldown(ip_ep_key, rule.code, cooldown_sec=6.0):
-                        if hit_by_write:
+                        if hit_by_error:
+                            dos_msg = f"Ráfaga de errores HTTP {log.status_code} sobre endpoint: {ep_errors} errores en {ep_win}s → {ep_display}"
+                        elif hit_by_write:
                             dos_msg = f"Martilleo DoS {log.http_method} sobre endpoint: {ep_writes} reqs en {ep_win}s → {ep_display}"
                         else:
                             dos_msg = f"Martilleo DoS sobre endpoint: {ep_hits} reqs en {ep_win}s → {ep_display}"
@@ -2143,29 +2228,17 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                                 'endpoint': ep_display,
                                 'endpoint_hits': ep_hits,
                                 'endpoint_writes': ep_writes,
+                                'endpoint_errors': ep_errors,
                                 'window_seconds': ep_win,
+                                'applied_thresholds': {
+                                    'total': total_thr,
+                                    'write': write_thr,
+                                    'error': err_thr,
+                                },
                             },
                         )
                         triggered_events.append(event)
                         risk_to_add += max(rule.risk_points, 90)
-                        # Alerta inmediata de emergencia DoS en Telegram (cooldown 60s por IP+endpoint)
-                        if not _is_in_event_cooldown(f"tg:{ip_ep_key}", 'TG-ENDPOINT-DOS', cooldown_sec=60.0):
-                            rps_est = round(max(ep_hits, ep_writes) / float(ep_win), 1)
-                            node_lbl = node.name if node else 'Direct'
-                            transaction.on_commit(
-                                lambda ep_d=ep_display, ip_s=target_client_ip, n_l=node_lbl, h_c=ep_hits, w_c=ep_writes, win_s=ep_win, r_e=rps_est, st=log.status_code, m_s=log.http_method: send_telegram_alert(
-                                    title="🔥 ATAQUE DoS ACTIVO SOBRE ENDPOINT",
-                                    message=(
-                                        f"Objetivo: {ep_d}\n"
-                                        f"IP Atacante: {ip_s} ({geo.get('country_name', 'Desconocido')})\n"
-                                        f"Proxy: {n_l} · Método: {m_s} · HTTP {st}\n"
-                                        f"Volumen: {h_c} reqs ({w_c} escrituras) en {win_s}s (~{r_e} req/s)\n"
-                                        f"Acción: Revisa el candidato prioritario o ejecuta /pendientes para bloquear en 1 clic."
-                                    ),
-                                    severity='CRITICAL',
-                                    event_type='dos_attack',
-                                )
-                            )
 
         # C2. Detección de DDoS Multi-IP y Colapso 5xx por Endpoint (ventana 15s)
         elif rule.code == 'R-DDOS-ENDPOINT-SURGE':
