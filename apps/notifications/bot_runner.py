@@ -3,6 +3,7 @@ import json
 import math
 import re
 import signal
+import threading
 import time
 import urllib.parse
 import requests
@@ -39,11 +40,27 @@ from .services import (
 
 
 _STOP_REQUESTED = False
+_STOP_EVENT = threading.Event()
+_POLL_SESSION_LOCK = threading.Lock()
+_POLL_SESSION = None
+
+
+def _sleep_interruptible(seconds):
+    """Espera interrumpible instantáneamente cuando llega SIGTERM/SIGINT."""
+    _STOP_EVENT.wait(timeout=max(0.0, float(seconds)))
 
 
 def _signal_handler(signum, frame):
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
+    _STOP_EVENT.set()
+    with _POLL_SESSION_LOCK:
+        sess = _POLL_SESSION
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
 
 
 def _answer_callback_query(bot_token, callback_query_id, text='', show_alert=False):
@@ -1338,7 +1355,9 @@ def run_bot_loop():
     Bucle principal de Long Polling para el Bot Interactivo de Mithril SIEM.
     No requiere puertos entrantes ni HTTPS público; se adapta en caliente cuando cambia el token o el switch.
     """
-    global _STOP_REQUESTED
+    global _STOP_REQUESTED, _POLL_SESSION
+    _STOP_REQUESTED = False
+    _STOP_EVENT.clear()
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
@@ -1346,70 +1365,95 @@ def run_bot_loop():
     offset = 0
     registered_token = ''
     last_poll_db_write = 0.0
+    poll_session = requests.Session()
+    with _POLL_SESSION_LOCK:
+        _POLL_SESSION = poll_session
 
-    while not _STOP_REQUESTED:
-        close_old_connections()
-        try:
-            config = TelegramConfig.objects.first()
-            bot_token = _resolve_bot_token(config)
-            is_enabled = bool(config.is_enabled) if config else False
-            interactive = bool(getattr(config, 'enable_interactive_bot', True)) if config else True
-
-            if not bot_token or not is_enabled or not interactive:
-                time.sleep(8)
-                continue
-
-            if bot_token != registered_token:
-                _register_bot_commands(bot_token)
-                registered_token = bot_token
-                offset = 0
-
-            resp = requests.get(
-                f"https://api.telegram.org/bot{bot_token}/getUpdates",
-                params={
-                    'offset': offset,
-                    'timeout': 20,
-                    'allowed_updates': json.dumps(['message', 'callback_query', 'my_chat_member']),
-                },
-                timeout=26,
-            )
-
-            now_m = time.monotonic()
-            if resp.status_code == 200:
-                data = resp.json()
-                if config and (now_m - last_poll_db_write) >= 25.0:
-                    last_poll_db_write = now_m
-                    TelegramConfig.objects.filter(id=config.id).update(bot_last_poll_at=timezone.now())
-
-                if data.get('ok'):
-                    for upd in data.get('result', []):
-                        upd_id = int(upd.get('update_id', 0))
-                        if upd_id >= offset:
-                            offset = upd_id + 1
-                        try:
-                            record_discovered_chat_from_update(upd)
-                            if upd.get('callback_query'):
-                                _handle_callback_query(bot_token, upd['callback_query'])
-                            elif upd.get('message'):
-                                _handle_command_message(bot_token, upd['message'])
-                        except Exception as e_upd:
-                            print(f"[Mithril Telegram Bot] Error procesando update #{upd_id}: {e_upd}", flush=True)
-            elif resp.status_code == 409:
-                # Otra instancia leyendo getUpdates; esperar suavemente
-                time.sleep(10)
-            elif resp.status_code == 401:
-                print("[Mithril Telegram Bot] Token inválido (401). Esperando actualización en configuración...", flush=True)
-                time.sleep(20)
-            else:
-                time.sleep(5)
-        except requests.exceptions.Timeout:
-            continue
-        except requests.exceptions.ConnectionError:
-            time.sleep(8)
-        except Exception as e:
-            print(f"[Mithril Telegram Bot] Error en ciclo Long Polling: {e}", flush=True)
-            time.sleep(6)
-        finally:
+    try:
+        while not _STOP_REQUESTED:
             close_old_connections()
+            try:
+                config = TelegramConfig.objects.first()
+                bot_token = _resolve_bot_token(config)
+                is_enabled = bool(config.is_enabled) if config else False
+                interactive = bool(getattr(config, 'enable_interactive_bot', True)) if config else True
+
+                if not bot_token or not is_enabled or not interactive:
+                    _sleep_interruptible(5)
+                    continue
+
+                if bot_token != registered_token:
+                    _register_bot_commands(bot_token)
+                    registered_token = bot_token
+                    offset = 0
+
+                if _STOP_REQUESTED:
+                    break
+
+                # Long-polling de 4s: Telegram entrega mensajes al instante (ms),
+                # y al recibir SIGTERM el contenedor cierra limpiamente muy por debajo de los 10s.
+                resp = poll_session.get(
+                    f"https://api.telegram.org/bot{bot_token}/getUpdates",
+                    params={
+                        'offset': offset,
+                        'timeout': 4,
+                        'allowed_updates': json.dumps(['message', 'callback_query', 'my_chat_member']),
+                    },
+                    timeout=(4, 6),
+                )
+
+                if _STOP_REQUESTED:
+                    break
+
+                now_m = time.monotonic()
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if config and (now_m - last_poll_db_write) >= 25.0:
+                        last_poll_db_write = now_m
+                        TelegramConfig.objects.filter(id=config.id).update(bot_last_poll_at=timezone.now())
+
+                    if data.get('ok'):
+                        for upd in data.get('result', []):
+                            if _STOP_REQUESTED:
+                                break
+                            upd_id = int(upd.get('update_id', 0))
+                            if upd_id >= offset:
+                                offset = upd_id + 1
+                            try:
+                                record_discovered_chat_from_update(upd)
+                                if upd.get('callback_query'):
+                                    _handle_callback_query(bot_token, upd['callback_query'])
+                                elif upd.get('message'):
+                                    _handle_command_message(bot_token, upd['message'])
+                            except Exception as e_upd:
+                                print(f"[Mithril Telegram Bot] Error procesando update #{upd_id}: {e_upd}", flush=True)
+                elif resp.status_code == 409:
+                    # Otra instancia leyendo getUpdates; esperar suavemente
+                    _sleep_interruptible(8)
+                elif resp.status_code == 401:
+                    print("[Mithril Telegram Bot] Token inválido (401). Esperando actualización en configuración...", flush=True)
+                    _sleep_interruptible(15)
+                else:
+                    _sleep_interruptible(4)
+            except requests.exceptions.Timeout:
+                continue
+            except requests.exceptions.ConnectionError:
+                if _STOP_REQUESTED:
+                    break
+                _sleep_interruptible(5)
+            except Exception as e:
+                if _STOP_REQUESTED:
+                    break
+                print(f"[Mithril Telegram Bot] Error en ciclo Long Polling: {e}", flush=True)
+                _sleep_interruptible(5)
+            finally:
+                close_old_connections()
+    finally:
+        with _POLL_SESSION_LOCK:
+            _POLL_SESSION = None
+        try:
+            poll_session.close()
+        except Exception:
+            pass
 
     print("🤖 [Mithril Telegram Bot] Listener detenido ordenadamente.", flush=True)

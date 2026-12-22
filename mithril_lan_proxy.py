@@ -7,6 +7,7 @@ Mithril LAN Proxy - Forwarder & Ingestion Daemon para Windows
 """
 
 import socket
+import signal
 import subprocess
 import threading
 import json
@@ -48,6 +49,12 @@ log_queue = queue.Queue(maxsize=30000)
 INGEST_WORKERS = 8
 INGEST_BATCH_MAX = 120
 _DROP_STATS = {"dropped": 0, "last_warn": 0.0}
+_STOP_EVENT = threading.Event()
+_WORKER_THREADS = []
+
+
+def _handle_shutdown_signal(signum, frame):
+    _STOP_EVENT.set()
 
 def forward_tcp_stream(src_sock, dst_sock):
     """Reenvía datos bidireccionales entre dos sockets TCP"""
@@ -93,29 +100,41 @@ def run_tcp_forwarder():
         print(f"❌ [TCP] Error enlazando {TCP_PORT}: {e}", flush=True)
         return
 
-    while True:
+    server.settimeout(0.5)
+    while not _STOP_EVENT.is_set():
         try:
             client_sock, client_addr = server.accept()
             t = threading.Thread(target=handle_tcp_client, args=(client_sock, client_addr), daemon=True)
             t.start()
+        except socket.timeout:
+            continue
         except Exception as e:
-            print(f"⚠️ [TCP] Error aceptando cliente: {e}", flush=True)
+            if not _STOP_EVENT.is_set():
+                print(f"⚠️ [TCP] Error aceptando cliente: {e}", flush=True)
+    try:
+        server.close()
+    except Exception:
+        pass
 
 def ingest_worker():
     """
     Consumidor de cola con micro-batching paralelo (hasta 120 logs/lote) y reintentos cortos
     para evitar pérdidas silenciosas o retrasos prolongados durante ráfagas DoS/DDoS.
+    Al recibir SIGTERM vacía el lote pendiente y finaliza ordenadamente.
     """
-    while True:
-        first_item = log_queue.get()
+    while not (_STOP_EVENT.is_set() and log_queue.empty()):
+        try:
+            first_item = log_queue.get(timeout=0.25)
+        except queue.Empty:
+            continue
         batch = [first_item]
         try:
-            deadline = time.monotonic() + 0.04
+            deadline = time.monotonic() + (0.01 if _STOP_EVENT.is_set() else 0.04)
             while len(batch) < INGEST_BATCH_MAX:
                 try:
                     batch.append(log_queue.get_nowait())
                 except queue.Empty:
-                    if time.monotonic() >= deadline:
+                    if _STOP_EVENT.is_set() or time.monotonic() >= deadline:
                         break
                     time.sleep(0.005)
 
@@ -126,29 +145,34 @@ def ingest_worker():
             }
             delivered = False
             last_err = None
-            for attempt in range(3):
+            max_attempts = 1 if _STOP_EVENT.is_set() else 3
+            req_timeout = 3 if _STOP_EVENT.is_set() else 15
+            for attempt in range(max_attempts):
                 try:
                     req = urllib.request.Request(INGEST_URL, data=payload_bytes, headers=headers, method="POST")
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                         resp.read()
                     delivered = True
                     break
                 except urllib.error.HTTPError as http_err:
                     last_err = http_err
-                    if http_err.code in (400, 403, 404):
+                    if http_err.code in (400, 403, 404) or _STOP_EVENT.is_set():
                         break
-                    time.sleep(0.25 * (attempt + 1))
+                    _STOP_EVENT.wait(timeout=0.25 * (attempt + 1))
                 except Exception as req_err:
                     last_err = req_err
-                    time.sleep(0.25 * (attempt + 1))
+                    if _STOP_EVENT.is_set():
+                        break
+                    _STOP_EVENT.wait(timeout=0.25 * (attempt + 1))
 
-            if not delivered and last_err is not None:
+            if not delivered and last_err is not None and not _STOP_EVENT.is_set():
                 now_w = time.monotonic()
                 if (now_w - _DROP_STATS["last_warn"]) >= 10.0:
                     _DROP_STATS["last_warn"] = now_w
                     print(f"⚠️ [UDP-INGEST] Error entregando lote ({len(batch)} logs, cola={log_queue.qsize()}): {last_err}", flush=True)
         except Exception as e:
-            print(f"⚠️ [UDP-INGEST] Error inesperado en worker: {e}", flush=True)
+            if not _STOP_EVENT.is_set():
+                print(f"⚠️ [UDP-INGEST] Error inesperado en worker: {e}", flush=True)
         finally:
             for _ in batch:
                 log_queue.task_done()
@@ -376,11 +400,21 @@ def run_udp_syslog_receiver():
 
     # Iniciar workers de ingestión concurrente para sostener ráfagas DoS/DDoS en tiempo real
     for _ in range(INGEST_WORKERS):
-        threading.Thread(target=ingest_worker, daemon=True).start()
+        wt = threading.Thread(target=ingest_worker, daemon=True)
+        wt.start()
+        _WORKER_THREADS.append(wt)
 
-    while True:
+    server.settimeout(0.5)
+    while not _STOP_EVENT.is_set():
         try:
             data, addr = server.recvfrom(BUFFER_SIZE)
+        except socket.timeout:
+            continue
+        except OSError:
+            if _STOP_EVENT.is_set():
+                break
+            continue
+        try:
             raw = data.decode('utf-8', errors='ignore')
             
             # 1. Si es un mensaje JSON (mithril_json o json_analytics)
@@ -451,7 +485,15 @@ def run_udp_syslog_receiver():
         except Exception:
             pass
 
+    try:
+        server.close()
+    except Exception:
+        pass
+
 def main():
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+
     print("=" * 65)
     print("🛡️  MITHRIL SIEM - LAN PORT FORWARDER & SYSLOG RECEIVER")
     print(f"   IP Escucha : {BIND_HOST}")
@@ -469,10 +511,18 @@ def main():
     t_udp.start()
 
     try:
-        while True:
-            time.sleep(1)
+        while not _STOP_EVENT.is_set():
+            _STOP_EVENT.wait(timeout=0.5)
     except KeyboardInterrupt:
-        print("\nDeteniendo forwarder...")
+        _STOP_EVENT.set()
+
+    # Cierre ordenado: dejar de aceptar UDP y vaciar el último micro-lote (máx 1.5s)
+    t_udp.join(timeout=0.8)
+    deadline = time.monotonic() + 1.2
+    for wt in list(_WORKER_THREADS):
+        rem = max(0.05, deadline - time.monotonic())
+        wt.join(timeout=rem)
+    print("📡 [UDP-SYSLOG] Receptor detenido ordenadamente.", flush=True)
 
 if __name__ == "__main__":
     main()

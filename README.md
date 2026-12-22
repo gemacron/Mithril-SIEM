@@ -164,6 +164,13 @@ sudo firewall-cmd --reload
 sudo ufw allow 9900/tcp && sudo ufw allow 5140/udp
 ```
 
+#### 4. Reinicio Rápido y Apagado Ordenado (`Graceful Shutdown`)
+`mithril-web` propaga `SIGTERM` limpiamente a Daphne (`--application-close-timeout 2`), al receptor Syslog UDP (`mithril_lan_proxy.py`, vaciando el último micro-lote) y al bot de Telegram (`run_telegram_bot`, long-polling de 4s), evitando el timeout de 10s / `SIGKILL` de Podman:
+```bash
+git pull origin main
+podman restart mithril-web mithril-worker mithril-beat
+```
+
 El sistema levanta automáticamente los 5 contenedores (incluyendo el receptor Syslog UDP `5140` integrado dentro de `mithril-web`):
 - **`mithril-db`**: PostgreSQL 16 con volumen persistente (`5432/tcp`).
 - **`mithril-redis`**: Redis 7 en memoria (`6379/tcp`).
