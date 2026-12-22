@@ -85,6 +85,13 @@ _AUTOMATION_UA_RX = re.compile(
     r'k6/|wrk\b|apachebench|siege/|hey/|vegeta|locust|jmeter)',
     re.IGNORECASE,
 )
+_DOS_ATTACK_TOOL_UA_RX = re.compile(
+    r'(?:sqlmap|nikto|nmap|gobuster|ffuf|nuclei|dirb|dirbuster|wpscan|hydra|zgrab|masscan|'
+    r'acunetix|nessus|burp|curl/|wget/|python-requests|python-urllib|go-http-client|httpx|'
+    r'aiohttp|scrapy|libwww-perl|headlesschrome|phantomjs|'
+    r'k6/|wrk\b|apachebench|siege/|hey/|vegeta|locust|jmeter)',
+    re.IGNORECASE,
+)
 _HIGH_CONFIDENCE_WEBSHELL_RX = re.compile(
     r'(?i)(?:(?:^|/)(?:shell|webshell|c99|r57|wso|b374k|alfa|alfa-rex|cmd|backdoor|eval-stdin|'
     r'phpunit|xmlrpc|wp-login|wp-config|adminer|phpinfo|pma|filemanager|upload_shell|probe)\.(?:php\d?|phtml|phar|pht|aspx?|jsp|jspx|cgi|pl|sh)$'
@@ -103,7 +110,12 @@ _DOS_ESCALATION_RULE_CODES = frozenset({
     'R-ENDPOINT-DOS-BURST',
     'R-DDOS-ENDPOINT-SURGE',
 })
-_TELEMETRY_INGEST_SUFFIXES = ('/gelf', '/v1/logs', '/v1/traces', '/v1/metrics', '/envelope')
+_TELEMETRY_INGEST_SUFFIXES = (
+    '/gelf', '/log', '/logs', '/v1/logs', '/v1/traces', '/v1/metrics',
+    '/envelope', '/telemetry', '/metrics', '/traces',
+    '/heartbeat', '/health', '/healthz', '/ping', '/status',
+    '/check_version', '/check-version', '/version', '/sync',
+)
 _SENSITIVE_DOS_ENDPOINT_RX = re.compile(
     r'(?i)(?:^|/)(?:login|auth|signin|signup|register|reset|forgot|recover|password|'
     r'restore|otp|verify|2fa|mfa|token|oauth|wp-login|xmlrpc)(?:/|$|[._-])'
@@ -146,7 +158,14 @@ def _is_static_or_telemetry_path(pure_path_low: str, status_code: int) -> bool:
 
 
 def _is_telemetry_accepted_endpoint(pure_path_low: str, status_code: int) -> bool:
-    return int(status_code or 0) in (202, 204) and pure_path_low.endswith(_TELEMETRY_INGEST_SUFFIXES)
+    return int(status_code or 0) in (200, 201, 202, 204) and pure_path_low.endswith(_TELEMETRY_INGEST_SUFFIXES)
+
+
+def _is_explicit_dos_tool_ua(user_agent: str) -> bool:
+    ua = str(user_agent or '').strip()
+    if not ua:
+        return False
+    return bool(_DOS_ATTACK_TOOL_UA_RX.search(ua))
 
 
 def _compute_endpoint_dos_thresholds(
@@ -163,14 +182,15 @@ def _compute_endpoint_dos_thresholds(
     Calcula umbrales adaptativos (total_thr, write_thr, err_thr) para R-ENDPOINT-DOS-BURST
     en ventana corta (10s), de forma 100% agnóstica a aplicaciones y sin IPs hardcodeadas:
     - Estricto en endpoints sensibles de autenticación/reseteo (/reset, /login, /otp, etc.).
-    - Estricto en scripts/bots/herramientas de carga (sin navegador estándar) y ante ráfagas 4xx/5xx.
-    - Realista para navegadores humanos con respuestas sanas (2xx/3xx) en llamadas AJAX/ERP y
-      carga paralela de miniaturas/previews con parámetros distintos.
+    - Estricto en herramientas de carga/escáneres (curl, k6, wrk, python, sqlmap...) y en ráfagas 4xx/5xx.
+    - Tolerante para telemetría/logs/heartbeats/sincronización con respuestas HTTP 2xx (cajeros, apps, IoT).
+    - Realista para navegadores y apps nativas (.NET, móviles, kioscos sin UA) cuando reciben HTTP 2xx/3xx.
     """
     cfg_base = max(25, int(base_threshold or 60))
     is_write = str(http_method or 'GET').upper() in ('POST', 'PUT', 'PATCH', 'DELETE')
     is_error = 400 <= int(status_code or 200) <= 599
     is_browser = _is_standard_browser_ua(user_agent)
+    is_attack_tool = _is_explicit_dos_tool_ua(user_agent)
     is_sensitive = bool(_SENSITIVE_DOS_ENDPOINT_RX.search(pure_path_low or ''))
     is_media_preview = (
         not is_write
@@ -181,14 +201,15 @@ def _compute_endpoint_dos_thresholds(
     if is_sensitive:
         return min(cfg_base, 40), 20, 15
 
-    if is_telemetry_ep:
-        return max(cfg_base, 120), max(cfg_base, 100), 25
-
-    if not is_browser:
+    if is_attack_tool:
         return min(cfg_base, 30), 20, 20
 
+    if is_telemetry_ep and not is_error:
+        return max(cfg_base * 2, 150), max(cfg_base * 2, 120), 25
+
+    # Navegadores y apps nativas / cajeros / terminales (incluso sin User-Agent) con respuestas sanas (2xx/3xx)
     write_thr = max(cfg_base, 60)
-    err_thr = 25
+    err_thr = 25 if is_browser else 20
     if is_media_preview or (not is_write and not is_error and int(distinct_queries or 0) >= 10):
         total_thr = max(cfg_base * 2, 150)
     else:
@@ -2254,7 +2275,7 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                 )
                 g_thr = max(40, int(rule.threshold_count or 80))
                 if is_telemetry_ep:
-                    g_thr = max(g_thr, 250)
+                    g_thr = max(g_thr, 300)
                 avg_per_ip = (g_total / float(g_distinct_ips)) if g_distinct_ips > 0 else 0.0
                 is_ddos_surge = (
                     g_distinct_ips >= 3
