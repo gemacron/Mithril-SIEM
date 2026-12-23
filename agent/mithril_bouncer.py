@@ -532,7 +532,24 @@ def init_firewall():
         except Exception as e:
             print(f"⚠️ [FIREWALL] Error iniciando ipset: {e}")
 
-def apply_blocklist(banned_ips: List[str]) -> bool:
+def flush_all_mithril_blocks() -> None:
+    """
+    Limpia de forma segura y determinista TODOS los bloqueos gestionados por Mithril en este proxy:
+    - Fail2ban jail 'mithril-jail' (unban --all)
+    - ipset 'mithril_f2b', 'mithril_f2b6' y 'mithril_blacklist'
+    - Cadena iptables 'MITHRIL_REALIP' (deja la cadena vacía y elimina cualquier salto en OUTPUT)
+    NUNCA modifica Nginx, SSH ni otras reglas/jails del sistema ajenos a Mithril.
+    """
+    subprocess.run(["fail2ban-client", "set", FAIL2BAN_JAIL, "unban", "--all"], capture_output=True, text=True, check=False)
+    for set_name in ("mithril_f2b", "mithril_f2b6", "mithril_blacklist"):
+        subprocess.run(["ipset", "flush", set_name], capture_output=True, text=True, check=False)
+    subprocess.run(["iptables", "-F", "MITHRIL_REALIP"], capture_output=True, text=True, check=False)
+    _delete_all_iptables_rules(["OUTPUT", "-p", "tcp", "-j", "MITHRIL_REALIP"])
+    _F2B_MEM_BANS.clear()
+    print(f"🧹 [LIBERACIÓN TOTAL] Todos los bloqueos Mithril (Fail2ban '{FAIL2BAN_JAIL}', ipset y MITHRIL_REALIP) fueron limpiados (Cero cambios en Nginx).")
+
+
+def apply_blocklist(banned_ips: List[str], force_flush: bool = False) -> bool:
     """
     Sincroniza la lista de IPs denegadas aprobadas por el operador en Mithril SIEM.
     - Valida y normaliza estrictamente cada IP (cero inyección, cero colisiones de prefijo).
@@ -561,8 +578,16 @@ def apply_blocklist(banned_ips: List[str]) -> bool:
     # 1. MODO RECOMENDADO: Fail2ban Smart Hybrid Action v3 (Exacta CRLF solo INPUT, sin OUTPUT, sin tocar Nginx)
     if BLOCK_METHOD == "fail2ban":
         if init_fail2ban():
-            current_f2b = get_fail2ban_banned_ips()
             target_set = set(safe_ips)
+            if force_flush and len(target_set) == 0:
+                flush_all_mithril_blocks()
+                print(f"✅ [FAIL2BAN v3] Sincronización activa: 0 IP(s) bloqueada(s) tras limpieza total (Cero cambios en Nginx).")
+                return True
+
+            if force_flush:
+                flush_all_mithril_blocks()
+
+            current_f2b = get_fail2ban_banned_ips()
             to_ban = sorted(target_set - current_f2b)
             to_unban = sorted(current_f2b - target_set)
 
@@ -588,6 +613,9 @@ def apply_blocklist(banned_ips: List[str]) -> bool:
                 else:
                     print(f"🔓 [FAIL2BAN] IP {ip} desbloqueada de jail '{FAIL2BAN_JAIL}', ipset y MITHRIL_REALIP.")
 
+            if len(target_set) == 0 and len(to_unban) > 0:
+                flush_all_mithril_blocks()
+
             print(f"✅ [FAIL2BAN v3] Sincronización activa: {len(target_set)} IP(s) bloqueada(s) [ipset L3/L4 + MITHRIL_REALIP exacto CRLF solo INPUT] (Cero cambios en Nginx).")
             return True
         else:
@@ -597,6 +625,9 @@ def apply_blocklist(banned_ips: List[str]) -> bool:
     if BLOCK_METHOD in ("ipset", "fail2ban"):
         try:
             init_firewall()
+            if force_flush or len(safe_ips) == 0:
+                subprocess.run(["ipset", "flush", "mithril_blacklist"], capture_output=True, text=True, check=False)
+                subprocess.run(["iptables", "-F", "MITHRIL_REALIP"], capture_output=True, text=True, check=False)
             subprocess.run(["ipset", "create", "mithril_temp", "hash:ip", "-exist"], check=True)
             subprocess.run(["ipset", "flush", "mithril_temp"], check=True)
             for ip in safe_ips:
@@ -1270,6 +1301,7 @@ def main():
     t_mirror.start()
     last_banned_set: Optional[Set[str]] = None
     last_protected_set: Optional[Set[str]] = None
+    last_flush_epoch: float = 0.0
     last_wan_probe = time.time() if _OWN_PUBLIC_WAN_IP else 0.0
 
     env_lat = os.getenv("NODE_LAT", "").strip()
@@ -1329,11 +1361,21 @@ def main():
             current_protected = get_dynamic_protected_snapshot()
             banned_ips = sync_resp.get("banned_ips", [])
             current_set = set(banned_ips)
-            # Reaplicar si cambió la lista de bloqueos o la lista de infraestructura protegida
-            if last_banned_set is None or current_set != last_banned_set or current_protected != last_protected_set:
-                apply_blocklist(banned_ips)
+            try:
+                remote_flush_epoch = float(sync_resp.get("flush_epoch") or 0.0)
+            except (TypeError, ValueError):
+                remote_flush_epoch = 0.0
+            should_force_flush = bool(
+                sync_resp.get("force_flush")
+                and (remote_flush_epoch > last_flush_epoch or (last_banned_set is None and len(current_set) == 0))
+            )
+            # Reaplicar si cambió la lista de bloqueos, la infraestructura protegida o llegó una orden force_flush
+            if should_force_flush or last_banned_set is None or current_set != last_banned_set or current_protected != last_protected_set:
+                apply_blocklist(banned_ips, force_flush=should_force_flush)
                 last_banned_set = current_set
                 last_protected_set = current_protected
+                if remote_flush_epoch > last_flush_epoch:
+                    last_flush_epoch = remote_flush_epoch
         else:
             print(f"⚠️ [SYNC-BANS] Error sincronizando lista de bans ({status_code})")
 

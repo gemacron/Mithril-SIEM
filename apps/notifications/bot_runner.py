@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import requests
 from datetime import timedelta
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 from apps.nodes.models import ProxyNode
 from apps.detection.models import TrafficLog, SecurityEvent
@@ -87,6 +87,7 @@ def _register_bot_commands(bot_token):
             json={
                 'commands': [
                     {'command': 'pendientes', 'description': 'Candidatos pendientes'},
+                    {'command': 'vaciar_candidatos', 'description': 'Vaciar candidatos'},
                     {'command': 'bloqueados', 'description': 'IPs bloqueadas activas'},
                     {'command': 'estado', 'description': 'Estado de proxies y SOC'},
                     {'command': 'ayuda', 'description': 'Guía de comandos'},
@@ -96,6 +97,81 @@ def _register_bot_commands(bot_token):
         )
     except Exception:
         pass
+
+
+def _build_clear_candidates_warning(total_pending):
+    """
+    Construye el mensaje de advertencia y confirmación obligatoria en 2 pasos antes de vaciar
+    la cola de candidatos pendientes desde Telegram.
+    """
+    cnt = int(total_pending or 0)
+    html_text = (
+        f"⚠️ <b>ADVERTENCIA — VACIAR COLA DE CANDIDATOS</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Estás por marcar como <b>DESCARTADOS</b> todos los candidatos pendientes actuales: <b>{cnt}</b>.\n\n"
+        f"• Las <b>IPs bloqueadas activas</b> NO se verán afectadas.\n"
+        f"• Los registros quedarán auditados y visibles en <code>/mitigation/dismissed/</code>.\n"
+        f"• Esta acción descarta de forma masiva toda la cola pendiente.\n\n"
+        f"❓ <b>¿Deseas realizar esta operación?</b>"
+    )
+    plain_text = (
+        f"ADVERTENCIA: Estás por descartar {cnt} candidato(s) pendiente(s). "
+        f"Las IPs bloqueadas activas NO se verán afectadas. ¿Deseas continuar?"
+    )
+    markup = {
+        'inline_keyboard': [
+            [
+                {'text': f'✅ Sí, vaciar ({cnt})', 'callback_data': 'cands:clear_confirm'},
+                {'text': '❌ Cancelar', 'callback_data': 'cands:clear_cancel'},
+            ]
+        ]
+    }
+    return html_text, plain_text, markup
+
+
+def _cleanup_cleared_candidates_async(cleared_rows, actor_label):
+    """Registra snapshots de feedback acotados y desactiva botones antiguos en Telegram sin bloquear el bot."""
+    def _worker():
+        close_old_connections()
+        try:
+            for cand_id, client_ip, reason_txt, trig_ev_id in cleared_rows[:40]:
+                try:
+                    ev_obj = SecurityEvent.objects.filter(id=trig_ev_id).first() if trig_ev_id else None
+                    cand_obj = BanCandidate.objects.filter(id=cand_id).first()
+                    record_security_decision_feedback(
+                        decision_label='FALSE_POSITIVE',
+                        client_ip=client_ip,
+                        decision_source='TELEGRAM_BOT',
+                        candidate=cand_obj,
+                        security_event=ev_obj,
+                        reviewer_label=actor_label,
+                        operator_note=f"Vaciado masivo de candidatos vía Telegram por {actor_label} ({str(reason_txt or '')[:160]})",
+                    )
+                except Exception:
+                    pass
+
+            cand_ids = [r[0] for r in cleared_rows]
+            if cand_ids:
+                recent_msgs = list(
+                    TelegramCandidateMessage.objects.filter(candidate_id__in=cand_ids)
+                    .order_by('-id')[:30]
+                )
+                seen_cands = set()
+                for tm in recent_msgs:
+                    if tm.candidate_id in seen_cands:
+                        continue
+                    seen_cands.add(tm.candidate_id)
+                    sync_candidate_telegram_messages(
+                        candidate_id=tm.candidate_id,
+                        resolution_badge_html=f"🧹 <b>DESCARTADO (Vaciado masivo)</b> por <b>{html.escape(actor_label)}</b> vía Telegram",
+                        reply_markup={'inline_keyboard': []},
+                    )
+        except Exception as e:
+            print(f"[Mithril Telegram Bot] Error en limpieza post-vaciado: {e}", flush=True)
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def _format_actor_label(from_user, recipient_obj=None):
@@ -1019,6 +1095,100 @@ def _handle_callback_query(bot_token, cq):
         )
         return
 
+    # 3B. VACIADO MASIVO DE CANDIDATOS (CON ADVERTENCIA Y CONFIRMACIÓN OBLIGATORIA EN 2 PASOS)
+    if len(parts) == 2 and parts[0] == 'cands' and parts[1] == 'clear_ask':
+        if not can_manage:
+            _answer_callback_query(bot_token, cq_id, "⛔ No tienes permiso para vaciar candidatos.", show_alert=True)
+            return
+        total_pending = BanCandidate.objects.filter(status='PENDING').count()
+        if total_pending == 0:
+            _answer_callback_query(bot_token, cq_id, "✅ La cola de candidatos ya está vacía.", show_alert=True)
+            return
+        warn_html, warn_plain, warn_kb = _build_clear_candidates_warning(total_pending)
+        if message_id:
+            edit_telegram_message(bot_token, chat_id, int(message_id), warn_html, reply_markup=warn_kb)
+        else:
+            _post_telegram_message(bot_token, chat_id, warn_html, warn_plain, thread_id=thread_id, reply_markup=warn_kb)
+        _answer_callback_query(bot_token, cq_id, "⚠️ Confirma la operación para vaciar la cola.")
+        return
+
+    if len(parts) == 2 and parts[0] == 'cands' and parts[1] == 'clear_cancel':
+        cancel_html = "❌ <b>Operación cancelada.</b> Los candidatos pendientes permanecen sin cambios."
+        if message_id:
+            edit_telegram_message(bot_token, chat_id, int(message_id), cancel_html, reply_markup={'inline_keyboard': []})
+        _answer_callback_query(bot_token, cq_id, "Operación cancelada.")
+        return
+
+    if len(parts) == 2 and parts[0] == 'cands' and parts[1] == 'clear_confirm':
+        if not can_manage:
+            _answer_callback_query(bot_token, cq_id, "⛔ No tienes permiso para vaciar candidatos.", show_alert=True)
+            return
+
+        now_ts = timezone.now()
+        with transaction.atomic():
+            pending_rows = list(
+                BanCandidate.objects.select_for_update()
+                .filter(status='PENDING')
+                .order_by('-created_at')
+                .values_list('id', 'client_ip', 'suggested_reason', 'trigger_event_id')
+            )
+            cleared_count = len(pending_rows)
+            if cleared_count > 0:
+                cand_ids = [r[0] for r in pending_rows]
+                unique_ips = list({r[1] for r in pending_rows if r[1]})
+                BanCandidate.objects.filter(id__in=cand_ids).update(
+                    status='DISMISSED',
+                    reviewed_by=None,
+                    reviewed_at=now_ts,
+                )
+                if unique_ips:
+                    IpReputation.objects.filter(
+                        client_ip__in=unique_ips,
+                        status='PENDING_BAN',
+                    ).update(status='MONITORED', current_risk_score=20)
+            else:
+                unique_ips = []
+
+        if cleared_count == 0:
+            empty_html = "ℹ️ <b>Sin candidatos pendientes.</b> La cola ya había sido vaciada previamente."
+            if message_id:
+                edit_telegram_message(bot_token, chat_id, int(message_id), empty_html, reply_markup={'inline_keyboard': []})
+            _answer_callback_query(bot_token, cq_id, "La cola ya estaba vacía.")
+            return
+
+        for ip_s in unique_ips:
+            invalidate_reputation_cache(ip_s)
+
+        AuditTrail.objects.create(
+            user=None,
+            action='DISMISS_ALL_CANDIDATES_TELEGRAM',
+            target=f"COLA PENDIENTE ({cleared_count} candidatos)",
+            details={
+                'cleared_count': cleared_count,
+                'sample_ips': unique_ips[:50],
+                'telegram_actor': actor_label,
+                'telegram_chat_id': chat_id,
+                'telegram_user_id': str(from_user.get('id') or ''),
+            },
+            ip_address='127.0.0.1',
+        )
+        _cleanup_cleared_candidates_async(pending_rows, actor_label)
+
+        done_time = timezone.localtime(now_ts).strftime('%H:%M:%S')
+        done_html = (
+            f"✅ <b>COLA DE CANDIDATOS VACIADA</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🗑️ <b>Descartados:</b> <code>{cleared_count}</code> candidato(s)\n"
+            f"👤 <b>Operador:</b> <b>{html.escape(actor_label)}</b> (<i>{done_time}</i>)\n"
+            f"🛡️ Las IPs bloqueadas activas no fueron modificadas."
+        )
+        if message_id:
+            edit_telegram_message(bot_token, chat_id, int(message_id), done_html, reply_markup={'inline_keyboard': []})
+        else:
+            _post_telegram_message(bot_token, chat_id, done_html, done_html, thread_id=thread_id)
+        _answer_callback_query(bot_token, cq_id, f"✅ {cleared_count} candidato(s) descartado(s).")
+        return
+
     # 4. REVOCAR BLOQUEO DESDE TELEGRAM
     if len(parts) == 3 and parts[0] == 'ban' and parts[1] == 'revoke':
         if not can_manage:
@@ -1238,7 +1408,7 @@ def _handle_command_message(bot_token, msg):
             f"Hola <b>{html.escape(actor_label)}</b>.\n"
             f"Tu Chat ID es: <code>{html.escape(chat_id)}</code>\n\n"
             f"{perm_txt}\n\n"
-            f"Comandos: /pendientes · /bloqueados · /estado · /ayuda"
+            f"Comandos: /pendientes · /vaciar_candidatos · /bloqueados · /estado · /ayuda"
         )
         _post_telegram_message(bot_token, chat_id, reply_html, reply_html, thread_id=thread_id)
         return
@@ -1257,12 +1427,37 @@ def _handle_command_message(bot_token, msg):
             f"🛡️ <b>Mithril SIEM — Comandos Disponibles</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <code>/pendientes</code> — Ver candidatos a bloqueo pendientes (con evidencia y botones 24h / 7d / Permanente)\n"
+            f"• <code>/vaciar_candidatos</code> — Vaciar toda la cola de candidatos pendientes (con advertencia y confirmación)\n"
             f"• <code>/bloqueados</code> — Ver IPs bloqueadas activas e intentos repelidos por el firewall\n"
             f"• <code>/estado</code> — Salud de los nodos Proxy Nginx, RPS y resumen SOC\n"
             f"• <code>/start</code> — Ver tu Chat ID y estado de permisos\n\n"
             f"👤 Tu nivel: <b>{perm_lbl}</b>"
         )
         _post_telegram_message(bot_token, chat_id, reply_html, reply_html, thread_id=thread_id)
+        return
+
+    if cmd in ('/vaciar_candidatos', '/vaciar'):
+        if not can_manage:
+            _post_telegram_message(
+                bot_token,
+                chat_id,
+                "⛔ <b>Permiso insuficiente.</b> Tu perfil en Mithril SIEM está en modo solo lectura y no puede vaciar candidatos.",
+                "Permiso insuficiente para vaciar candidatos.",
+                thread_id=thread_id,
+            )
+            return
+        total_pending = BanCandidate.objects.filter(status='PENDING').count()
+        if total_pending == 0:
+            _post_telegram_message(
+                bot_token,
+                chat_id,
+                "✅ <b>Sin candidatos pendientes.</b> La cola de mitigación ya está vacía.",
+                "Sin candidatos pendientes.",
+                thread_id=thread_id,
+            )
+            return
+        warn_html, warn_plain, warn_kb = _build_clear_candidates_warning(total_pending)
+        _post_telegram_message(bot_token, chat_id, warn_html, warn_plain, thread_id=thread_id, reply_markup=warn_kb)
         return
 
     if cmd == '/pendientes':
@@ -1282,14 +1477,23 @@ def _handle_command_message(bot_token, msg):
             )
             return
 
+        header_markup = (
+            {'inline_keyboard': [[{'text': f'🧹 Vaciar Todos los Pendientes ({total_pending})', 'callback_data': 'cands:clear_ask'}]]}
+            if can_manage
+            else None
+        )
         if total_pending > len(pending):
-            _post_telegram_message(
-                bot_token,
-                chat_id,
-                f"⚠️ Hay <b>{total_pending}</b> candidatos pendientes. Mostrando los <b>{len(pending)}</b> más recientes:",
-                f"Hay {total_pending} candidatos pendientes.",
-                thread_id=thread_id,
-            )
+            hdr_html = f"⚠️ Hay <b>{total_pending}</b> candidatos pendientes. Mostrando los <b>{len(pending)}</b> más recientes:"
+        else:
+            hdr_html = f"⚠️ Hay <b>{total_pending}</b> candidato(s) pendiente(s) de decisión:"
+        _post_telegram_message(
+            bot_token,
+            chat_id,
+            hdr_html,
+            f"Hay {total_pending} candidatos pendientes.",
+            thread_id=thread_id,
+            reply_markup=header_markup,
+        )
 
         for cand in pending:
             ev = cand.trigger_event

@@ -16,8 +16,47 @@
     <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
       <span class="badge safe" style="font-size: 0.72rem;">🛡️ {{ total_repelled|default:0 }} INTENTOS REPELIDOS</span>
       <span class="badge critical">{{ bans|length }} ACTIVOS</span>
+      {% if user_perms.can_revoke_bans %}
+      <button
+        type="button"
+        class="btn btn-dim"
+        onclick="openRevokeAllModal()"
+        style="padding: 0.35rem 0.78rem; font-size: 0.74rem; color: #fbbf24; border-color: rgba(251, 191, 36, 0.55); background: rgba(251, 191, 36, 0.08);"
+        title="Revocar todos los bloqueos activos y limpiar Fail2ban/ipset/MITHRIL_REALIP en todos los servidores proxy"
+      >
+        {% if bans|length > 0 %}🧹 Quitar Todos los Bloqueos{% else %}🧹 Forzar Limpieza en Proxies{% endif %}
+      </button>
+      {% endif %}
     </div>
   </div>
+
+  {% if flush_status.flush %}
+  <div id="proxyFlushBanner" style="padding: 0.85rem 1.25rem; border-bottom: 1px solid var(--border-dim); background: rgba(16, 185, 129, 0.06);">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.55rem;">
+      <div style="font-size: 0.78rem; color: var(--text-main);">
+        <strong style="color: #34d399;">🧹 Última Liberación Total en Servidores:</strong>
+        <span>{{ flush_status.flush.requested_at_str }}</span> ·
+        Operador: <strong style="color: var(--neon-cyan);">{{ flush_status.flush.operator }}</strong> ·
+        IPs revocadas: <strong>{{ flush_status.flush.revoked_count }}</strong>
+        {% if flush_status.flush.reason %}
+        · <span style="color: var(--text-muted);">Motivo: {{ flush_status.flush.reason|truncatechars:110 }}</span>
+        {% endif %}
+      </div>
+      <span id="proxyFlushGlobalBadge" class="badge {% if flush_status.all_synced %}safe{% else %}high{% endif %}" style="font-size: 0.7rem;">
+        {% if flush_status.all_synced %}✅ Todos los proxies sincronizados{% else %}⏳ Sincronizando proxies (~15s)...{% endif %}
+      </span>
+    </div>
+    <div id="proxyFlushNodesContainer" style="display: flex; flex-wrap: wrap; gap: 0.45rem;">
+      {% for pn in flush_status.nodes %}
+      <span class="badge {% if pn.state_badge == 'CLEAN' or pn.state_badge == 'SYNCED' %}safe{% elif pn.state_badge == 'PENDING' %}high{% else %}low{% endif %}" style="font-size: 0.71rem; font-family: var(--font-mono);" title="IP {{ pn.ip_address }} · Última sync: {{ pn.synced_at }}">
+        {{ pn.name }}: {{ pn.state_label }} ({{ pn.synced_at }})
+      </span>
+      {% empty %}
+      <span style="font-size: 0.74rem; color: var(--text-dim);">Sin nodos proxy registrados.</span>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
 
   <div class="panel-body" style="padding: 0;">
     <table class="terminal-table">
@@ -114,6 +153,79 @@
     </table>
   </div>
 </div>
+
+<!-- Modal de Emergencia: Quitar Todos los Bloqueos en los Servidores -->
+{% if user_perms.can_revoke_bans %}
+<div id="revokeAllBansModal" style="display: none; position: fixed; inset: 0; background: rgba(4, 7, 15, 0.9); backdrop-filter: blur(5px); z-index: 10000; align-items: center; justify-content: center; padding: 1rem;" onclick="if (event.target === this) closeRevokeAllModal();">
+  <div class="panel" style="width: 100%; max-width: 600px; border: 1px solid rgba(251, 191, 36, 0.65); box-shadow: 0 0 36px rgba(251, 191, 36, 0.2);">
+    <div class="panel-header" style="border-bottom: 1px solid var(--border-dim);">
+      <div class="panel-title" style="color: #fbbf24;">
+        <span>🧹</span> LIBERACIÓN TOTAL DE BLOQUEOS EN SERVIDORES
+      </div>
+      <button type="button" class="btn btn-dim" style="padding: 0.2rem 0.6rem;" onclick="closeRevokeAllModal()">✕</button>
+    </div>
+    <form method="POST" action="{% url 'mitigation:revoke_all_bans' %}" class="panel-body" style="padding: 1.15rem; display: flex; flex-direction: column; gap: 0.9rem;">
+      {% csrf_token %}
+      <div style="background: rgba(251, 191, 36, 0.09); border: 1px solid rgba(251, 191, 36, 0.45); border-left: 4px solid #fbbf24; border-radius: 6px; padding: 0.85rem; font-size: 0.8rem; color: var(--text-main); line-height: 1.45;">
+        <strong>⚠️ Atención — Acción de Emergencia Global:</strong>
+        <ul style="margin: 0.45rem 0 0 1.15rem; padding: 0; color: var(--text-muted);">
+          <li>Revocará <strong style="color: var(--neon-crimson);">{{ bans|length }}</strong> bloqueo(s) activo(s) en la base de datos.</li>
+          <li>Ordenará limpieza inmediata de <code>Fail2ban (mithril-jail)</code>, <code>ipset (mithril_f2b/f2b6)</code> y cadena <code>MITHRIL_REALIP</code> en los <strong>{{ proxy_nodes_count|default:0 }}</strong> servidor(es) proxy (~15s).</li>
+          <li><strong>No modifica ni recarga Nginx</strong>, ni toca reglas SSH u otras reglas del firewall del servidor.</li>
+          <li>Quedará registrado en <strong>Auditoría</strong> y se notificará en <strong>Telegram</strong>.</li>
+        </ul>
+      </div>
+
+      <div>
+        <label for="revokeAllReason" style="display: block; font-size: 0.76rem; color: var(--text-muted); margin-bottom: 0.35rem;">
+          Motivo operativo <span style="color: var(--neon-crimson);">*</span>
+        </label>
+        <input
+          id="revokeAllReason"
+          type="text"
+          name="reason"
+          required
+          minlength="3"
+          maxlength="400"
+          class="form-input"
+          placeholder="Ej.: Verificación de conectividad / falso positivo masivo / mantenimiento"
+          oninput="validateRevokeAllForm()"
+        >
+      </div>
+
+      <div>
+        <label for="revokeAllConfirmWord" style="display: block; font-size: 0.76rem; color: var(--text-muted); margin-bottom: 0.35rem;">
+          Escribe <code style="color: #fbbf24; font-weight: 700;">LIBERAR</code> para confirmar <span style="color: var(--neon-crimson);">*</span>
+        </label>
+        <input
+          id="revokeAllConfirmWord"
+          type="text"
+          name="confirm_word"
+          required
+          autocomplete="off"
+          class="form-input"
+          placeholder="LIBERAR"
+          oninput="validateRevokeAllForm()"
+          style="font-family: var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase;"
+        >
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 0.6rem; padding-top: 0.5rem; border-top: 1px solid var(--border-dim);">
+        <button type="button" class="btn btn-dim" onclick="closeRevokeAllModal()">Cancelar</button>
+        <button
+          id="revokeAllSubmitBtn"
+          type="submit"
+          class="btn btn-crimson"
+          disabled
+          style="opacity: 0.5; cursor: not-allowed;"
+        >
+          🧹 Confirmar Liberación Total
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
 
 <!-- Modal Forense Completo de IP Bloqueada -->
 <div id="banForensicModal" style="display: none; position: fixed; inset: 0; background: rgba(4, 7, 15, 0.9); backdrop-filter: blur(5px); z-index: 9999; align-items: center; justify-content: center; padding: 1rem;" onclick="if (event.target === this) closeBanForensicModal();">
@@ -714,9 +826,73 @@
     });
   }
 
+  function openRevokeAllModal() {
+    const modal = document.getElementById('revokeAllBansModal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    const wordInput = document.getElementById('revokeAllConfirmWord');
+    const reasonInput = document.getElementById('revokeAllReason');
+    if (wordInput) wordInput.value = '';
+    validateRevokeAllForm();
+    if (reasonInput) reasonInput.focus();
+  }
+
+  function closeRevokeAllModal() {
+    const modal = document.getElementById('revokeAllBansModal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  function validateRevokeAllForm() {
+    const wordEl = document.getElementById('revokeAllConfirmWord');
+    const reasonEl = document.getElementById('revokeAllReason');
+    const submitBtn = document.getElementById('revokeAllSubmitBtn');
+    if (!wordEl || !reasonEl || !submitBtn) return;
+    const ok = wordEl.value.trim().toUpperCase() === 'LIBERAR' && reasonEl.value.trim().length >= 3;
+    submitBtn.disabled = !ok;
+    submitBtn.style.opacity = ok ? '1' : '0.5';
+    submitBtn.style.cursor = ok ? 'pointer' : 'not-allowed';
+  }
+
+  // Polling ligero en vivo mientras algún proxy esté pendiente de confirmar la limpieza total
+  (function initProxyFlushPolling() {
+    const banner = document.getElementById('proxyFlushBanner');
+    const badge = document.getElementById('proxyFlushGlobalBadge');
+    const container = document.getElementById('proxyFlushNodesContainer');
+    if (!banner || !badge || !container) return;
+    const initiallySynced = {% if flush_status.all_synced %}true{% else %}false{% endif %};
+    if (initiallySynced) return;
+
+    let attempts = 0;
+    const pollTimer = setInterval(() => {
+      attempts += 1;
+      if (attempts > 40) {
+        clearInterval(pollTimer);
+        return;
+      }
+      fetch("{% url 'mitigation:flush_status_api' %}")
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!data || data.status !== 'ok' || !Array.isArray(data.nodes)) return;
+          container.innerHTML = data.nodes.map(pn => {
+            const cls = (pn.state_badge === 'CLEAN' || pn.state_badge === 'SYNCED')
+              ? 'safe'
+              : (pn.state_badge === 'PENDING' ? 'high' : 'low');
+            return `<span class="badge ${cls}" style="font-size: 0.71rem; font-family: var(--font-mono);" title="IP ${_banEscHtml(pn.ip_address)} · Última sync: ${_banEscHtml(pn.synced_at)}">${_banEscHtml(pn.name)}: ${_banEscHtml(pn.state_label)} (${_banEscHtml(pn.synced_at)})</span>`;
+          }).join('');
+          if (data.all_synced) {
+            badge.className = 'badge safe';
+            badge.textContent = '✅ Todos los proxies sincronizados';
+            clearInterval(pollTimer);
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+  })();
+
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeBanForensicModal();
+      closeRevokeAllModal();
     }
   });
 </script>

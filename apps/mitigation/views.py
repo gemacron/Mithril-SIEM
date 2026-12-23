@@ -1,8 +1,11 @@
 import csv
 import html
+import time
 import urllib.parse
 from datetime import timedelta
+from django.core.cache import cache
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.db.models import F, Q
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
@@ -847,6 +850,96 @@ def manual_ban_ip_view(request):
     referer = request.META.get('HTTP_REFERER')
     return redirect(referer) if referer else redirect('mitigation:active_bans')
 
+_EMERGENCY_FLUSH_CACHE_KEY = 'mithril:emergency_flush_state:v1'
+_NODE_BAN_SYNC_CACHE_PREFIX = 'mithril:node_ban_sync_state:v1:'
+
+
+def _build_proxy_flush_status():
+    """
+    Construye el estado en vivo de la última orden de liberación masiva y la sincronización
+    confirmada por cada servidor proxy registrado (sin migraciones de BD).
+    """
+    try:
+        flush_state = cache.get(_EMERGENCY_FLUSH_CACHE_KEY)
+    except Exception:
+        flush_state = None
+
+    if not flush_state:
+        cutoff = timezone.now() - timedelta(hours=24)
+        last_audit = (
+            AuditTrail.objects.filter(action='REVOKE_ALL_BANS', created_at__gte=cutoff)
+            .select_related('user')
+            .order_by('-created_at')
+            .first()
+        )
+        if last_audit:
+            det = last_audit.details if isinstance(last_audit.details, dict) else {}
+            flush_state = {
+                'requested_epoch': float(det.get('flush_epoch') or last_audit.created_at.timestamp()),
+                'requested_at_str': timezone.localtime(last_audit.created_at).strftime('%Y-%m-%d %H:%M:%S'),
+                'operator': last_audit.user.username if last_audit.user else 'Operador',
+                'reason': str(det.get('reason') or ''),
+                'revoked_count': int(det.get('revoked_count') or 0),
+                'mode': 'REVOKE_ALL' if int(det.get('revoked_count') or 0) > 0 else 'FORCE_FLUSH',
+            }
+
+    req_epoch = float(flush_state.get('requested_epoch', 0.0)) if isinstance(flush_state, dict) else 0.0
+    nodes_qs = list(ProxyNode.objects.all().order_by('name'))
+    node_rows = []
+    all_synced = True
+    now_ts = timezone.now()
+
+    for n in nodes_qs:
+        try:
+            nsync = cache.get(f"{_NODE_BAN_SYNC_CACHE_PREFIX}{n.id}")
+        except Exception:
+            nsync = None
+        nsync = nsync if isinstance(nsync, dict) else {}
+        synced_epoch = float(nsync.get('synced_epoch') or 0.0)
+        synced_at_str = str(nsync.get('synced_at_str') or '')
+        ban_count = nsync.get('ban_count')
+        is_online = bool(
+            n.status in ('ONLINE', 'DEGRADED')
+            and n.last_heartbeat
+            and (now_ts - n.last_heartbeat) <= timedelta(minutes=3)
+        )
+        synced_after_flush = bool(req_epoch > 0.0 and synced_epoch >= req_epoch)
+        if req_epoch > 0.0 and not synced_after_flush:
+            all_synced = False
+
+        if synced_after_flush and ban_count == 0:
+            state_badge = 'CLEAN'
+            state_label = '✅ Limpio (0 bloqueos)'
+        elif synced_after_flush:
+            state_badge = 'SYNCED'
+            state_label = f'✅ Sincronizado ({ban_count} activos)'
+        elif req_epoch > 0.0:
+            state_badge = 'PENDING' if is_online else 'OFFLINE'
+            state_label = '⏳ Esperando sync (~15s)' if is_online else '⚠️ Proxy sin heartbeat'
+        else:
+            state_badge = 'ONLINE' if is_online else 'OFFLINE'
+            state_label = '🟢 Conectado' if is_online else '⚪ Sin heartbeat reciente'
+
+        node_rows.append({
+            'id': n.id,
+            'name': n.name,
+            'ip_address': n.ip_address,
+            'is_online': is_online,
+            'synced_after_flush': synced_after_flush,
+            'synced_at': synced_at_str or (timezone.localtime(n.last_heartbeat).strftime('%H:%M:%S') if n.last_heartbeat else '-'),
+            'ban_count': ban_count,
+            'state_badge': state_badge,
+            'state_label': state_label,
+        })
+
+    return {
+        'flush': flush_state,
+        'nodes': node_rows,
+        'all_synced': all_synced if (flush_state and node_rows) else False,
+        'active_bans_count': ActiveBan.objects.filter(is_active=True).count(),
+    }
+
+
 @mithril_permission_required('can_view_threats')
 def active_bans_list_view(request):
     # Expirar automáticamente bloqueos cuyo tiempo haya concluido
@@ -856,9 +949,12 @@ def active_bans_list_view(request):
     for b in bans:
         b.is_cloudflare = is_cloudflare_ip(b.client_ip)
         total_repelled += (b.blocked_attempts or 0)
+    flush_status = _build_proxy_flush_status()
     return render(request, 'mitigation/active_bans.html', {
         'bans': bans,
         'total_repelled': total_repelled,
+        'flush_status': flush_status,
+        'proxy_nodes_count': len(flush_status['nodes']),
     })
 
 @mithril_permission_required('can_view_threats', force_json=True)
@@ -1231,6 +1327,144 @@ def revoke_ban_view(request, ban_id):
     messages.warning(request, f"Bloqueo para la IP {ban.client_ip} ha sido revocado.")
     return redirect('mitigation:active_bans')
 
+
+@mithril_permission_required('can_revoke_bans')
+def revoke_all_bans_view(request):
+    """
+    Módulo de liberación masiva de emergencia:
+    - Revoca atómicamente todos los bloqueos activos en BD (ActiveBan) y restablece reputación BANNED -> MONITORED.
+    - Emite una orden global force_flush para que TODOS los servidores proxy limpien Fail2ban, ipset y MITHRIL_REALIP
+      (incluso si en BD ya figuraban 0 bloqueos y quedara alguna regla residual en un nodo).
+    - Exige permiso can_revoke_bans, palabra de confirmación explícita ('LIBERAR') y motivo obligatorio auditable.
+    """
+    if request.method != 'POST':
+        return redirect('mitigation:active_bans')
+
+    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    confirm_word = (request.POST.get('confirm_word') or '').strip().upper()
+    reason = (request.POST.get('reason') or '').strip()[:400]
+
+    if confirm_word != 'LIBERAR':
+        msg = "Confirmación inválida. Debes escribir exactamente la palabra LIBERAR para ejecutar la liberación total."
+        if is_ajax:
+            return JsonResponse({'status': 'error', 'message': msg}, status=400)
+        messages.error(request, msg)
+        return redirect('mitigation:active_bans')
+
+    if len(reason) < 3:
+        msg = "Debes indicar un motivo operativo (mínimo 3 caracteres) para auditar la liberación total."
+        if is_ajax:
+            return JsonResponse({'status': 'error', 'message': msg}, status=400)
+        messages.error(request, msg)
+        return redirect('mitigation:active_bans')
+
+    now_ts = timezone.now()
+    flush_epoch = time.time()
+
+    with transaction.atomic():
+        active_qs = ActiveBan.objects.select_for_update().filter(is_active=True)
+        revoked_bans_meta = list(active_qs.values_list('id', 'client_ip', 'reason'))
+        revoked_ids = [row[0] for row in revoked_bans_meta]
+        revoked_ips = [row[1] for row in revoked_bans_meta]
+        revoked_count = len(revoked_ips)
+
+        if revoked_ids:
+            ActiveBan.objects.filter(id__in=revoked_ids).update(
+                is_active=False,
+                revoked_at=now_ts,
+                revoked_by=request.user,
+            )
+            NodeBanSync.objects.filter(ban_id__in=revoked_ids).update(is_synced=False)
+
+        # Restablecer reputaciones marcadas como BANNED (incluye cualquier desincronización histórica)
+        IpReputation.objects.filter(status='BANNED').update(status='MONITORED', current_risk_score=0)
+
+    for ip_s in revoked_ips:
+        invalidate_reputation_cache(ip_s)
+
+    flush_state = {
+        'requested_epoch': flush_epoch,
+        'requested_at_str': timezone.localtime(now_ts).strftime('%Y-%m-%d %H:%M:%S'),
+        'operator': request.user.username,
+        'reason': reason,
+        'revoked_count': revoked_count,
+        'mode': 'REVOKE_ALL' if revoked_count > 0 else 'FORCE_FLUSH',
+    }
+    try:
+        cache.set(_EMERGENCY_FLUSH_CACHE_KEY, flush_state, timeout=86400)
+    except Exception:
+        pass
+
+    AuditTrail.objects.create(
+        user=request.user,
+        action='REVOKE_ALL_BANS',
+        target=f"TODOS LOS SERVIDORES ({revoked_count} IPs)",
+        details={
+            'revoked_count': revoked_count,
+            'revoked_ips_sample': revoked_ips[:50],
+            'reason': reason,
+            'force_flush': True,
+            'flush_epoch': flush_epoch,
+        },
+        ip_address=request.META.get('REMOTE_ADDR'),
+    )
+
+    # Registrar snapshots de decisión para aprendizaje IA (acotado para mantener respuesta inmediata)
+    for _, ip_s, orig_reason in revoked_bans_meta[:30]:
+        try:
+            record_security_decision_feedback(
+                decision_label='REVOKED_FALSE_POSITIVE',
+                client_ip=ip_s,
+                decision_source='WEB_UI',
+                reviewer_user=request.user,
+                reviewer_label=request.user.username,
+                operator_note=f"Liberación masiva de emergencia ({reason[:180]}) | Motivo original: {str(orig_reason or '')[:140]}",
+            )
+        except Exception:
+            pass
+
+    proxy_count = ProxyNode.objects.count()
+    action_desc = (
+        f"Se revocaron {revoked_count} bloqueo(s) activo(s) y se ordenó limpieza total de Fail2ban/ipset/MITHRIL_REALIP."
+        if revoked_count > 0
+        else "Se ordenó limpieza forzada de Fail2ban/ipset/MITHRIL_REALIP (0 bloqueos activos en BD)."
+    )
+    send_telegram_alert(
+        title="🧹 LIBERACIÓN TOTAL DE BLOQUEOS EJECUTADA",
+        message=(
+            f"Operador: {request.user.username}\n"
+            f"IPs liberadas: {revoked_count}\n"
+            f"Servidores proxy alcanzados: {proxy_count}\n"
+            f"Motivo: {reason}\n"
+            f"Acción: {action_desc}"
+        ),
+        severity='HIGH',
+        event_type='ban_action',
+    )
+
+    if is_ajax:
+        return JsonResponse({
+            'status': 'ok',
+            'revoked_count': revoked_count,
+            'flush_status': _build_proxy_flush_status(),
+        })
+
+    messages.warning(
+        request,
+        f"🧹 Liberación total ordenada: {revoked_count} IP(s) revocada(s). Los {proxy_count} servidor(es) proxy limpiarán Fail2ban/ipset/MITHRIL_REALIP en ~15 segundos.",
+    )
+    return redirect('mitigation:active_bans')
+
+
+@mithril_permission_required('can_view_threats', force_json=True)
+def flush_status_api_view(request):
+    """Devuelve el estado en vivo de sincronización/limpieza de bloqueos por cada servidor proxy."""
+    return JsonResponse({
+        'status': 'ok',
+        **_build_proxy_flush_status(),
+    })
+
+
 @csrf_exempt
 def api_node_sync_bans(request):
     """
@@ -1262,8 +1496,35 @@ def api_node_sync_bans(request):
     ban_ips = [b.client_ip for b in active_bans if not get_ip_block_protection(b.client_ip)['protected']]
     protected_ips = sorted(get_own_public_wan_ips() | get_own_internal_infra_ips())
 
-    # Confirmar sincronización para este nodo en cada bloqueo activo
+    # Verificar si existe una orden de limpieza masiva pendiente para este proxy
     now_ts = timezone.now()
+    now_epoch = time.time()
+    try:
+        flush_state = cache.get(_EMERGENCY_FLUSH_CACHE_KEY)
+        prev_sync = cache.get(f"{_NODE_BAN_SYNC_CACHE_PREFIX}{node.id}") or {}
+    except Exception:
+        flush_state = None
+        prev_sync = {}
+
+    flush_epoch = float(flush_state.get('requested_epoch') or 0.0) if isinstance(flush_state, dict) else 0.0
+    prev_synced_epoch = float(prev_sync.get('synced_epoch') or 0.0) if isinstance(prev_sync, dict) else 0.0
+    force_flush = bool(len(ban_ips) == 0 or (flush_epoch > 0.0 and prev_synced_epoch < flush_epoch))
+
+    try:
+        cache.set(
+            f"{_NODE_BAN_SYNC_CACHE_PREFIX}{node.id}",
+            {
+                'synced_epoch': now_epoch,
+                'synced_at_str': timezone.localtime(now_ts).strftime('%H:%M:%S'),
+                'ban_count': len(ban_ips),
+                'force_flush_sent': force_flush,
+            },
+            timeout=86400,
+        )
+    except Exception:
+        pass
+
+    # Confirmar sincronización para este nodo en cada bloqueo activo
     for b in active_bans:
         NodeBanSync.objects.update_or_create(
             ban=b,
@@ -1277,4 +1538,6 @@ def api_node_sync_bans(request):
         'count': len(ban_ips),
         'banned_ips': ban_ips,
         'protected_ips': protected_ips,
+        'force_flush': force_flush,
+        'flush_epoch': flush_epoch,
     })
