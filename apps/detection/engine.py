@@ -217,6 +217,77 @@ def _compute_endpoint_dos_thresholds(
     return total_thr, write_thr, err_thr
 
 
+def _count_endpoint_4xx_in_window(endpoint_key: str, now_mono: float, window_sec: int) -> int:
+    """Cuenta errores HTTP 4xx en la ventana móvil global de un endpoint sin alterar la firma de retorno existente."""
+    cutoff = now_mono - max(5, int(window_sec or 15))
+    with _MEM_WINDOW_LOCK:
+        dq = _MEM_ENDPOINT_GLOBAL_WINDOW.get(endpoint_key)
+        if not dq:
+            return 0
+        return sum(1 for ts_val, _, st_val in dq if ts_val >= cutoff and 400 <= st_val <= 499)
+
+
+def _evaluate_ddos_endpoint_surge(
+    *,
+    base_threshold: int,
+    pure_path_low: str,
+    g_total: int,
+    g_distinct_ips: int,
+    g_5xx: int,
+    g_4xx: int,
+    g_top_ips,
+    is_telemetry_ep: bool = False,
+):
+    """
+    Evalúa de forma agnóstica si un pico multi-IP sobre un endpoint es un ataque DDoS real o saturación,
+    diferenciándolo de tráfico orgánico distribuido (ej. flotas de cajeros, apps o usuarios haciendo
+    1–5 peticiones sanas HTTP 200 por IP):
+    - Colapso 5xx (>= 25 errores 500-599 en ventana): alerta inmediata de saturación.
+    - Tormenta distribuida de errores 4xx/5xx (>= 60 errores desde >= 3 IPs, max_ip >= 10): alerta inmediata.
+    - DDoS volumétrico con HTTP 200: exige concentración real por IP (avg >= 8..10 o max_ip >= 20..35).
+    - Escala a BanCandidate únicamente IPs con >= 12..15 peticiones en ventana (nunca clientes con 1–5 hits).
+    """
+    cfg_base = max(40, int(base_threshold or 80))
+    is_sensitive = bool(_SENSITIVE_DOS_ENDPOINT_RX.search(pure_path_low or ''))
+    avg_per_ip = (g_total / float(g_distinct_ips)) if g_distinct_ips > 0 else 0.0
+    max_ip_cnt = int(g_top_ips[0][1]) if g_top_ips else 0
+    total_err = int(g_5xx or 0) + int(g_4xx or 0)
+
+    is_5xx_collapse = int(g_5xx or 0) >= 25
+    is_error_flood = (
+        g_distinct_ips >= 3
+        and total_err >= 60
+        and max_ip_cnt >= 10
+    )
+
+    if is_sensitive:
+        vol_thr = max(120, cfg_base)
+        is_volumetric_ddos = (
+            g_distinct_ips >= 3
+            and g_total >= vol_thr
+            and (avg_per_ip >= 8.0 or max_ip_cnt >= 20)
+        )
+        offender_min_hits = 12
+    else:
+        vol_thr = max(600, cfg_base * 6) if is_telemetry_ep else max(450, cfg_base * 5)
+        is_volumetric_ddos = (
+            g_distinct_ips >= 3
+            and g_total >= vol_thr
+            and (avg_per_ip >= 10.0 or max_ip_cnt >= 35)
+        )
+        offender_min_hits = 15
+
+    return {
+        'triggered': bool(is_5xx_collapse or is_error_flood or is_volumetric_ddos),
+        'is_5xx_collapse': is_5xx_collapse,
+        'is_error_flood': is_error_flood,
+        'is_volumetric_ddos': is_volumetric_ddos,
+        'offender_min_hits': offender_min_hits,
+        'avg_per_ip': avg_per_ip,
+        'max_ip_cnt': max_ip_cnt,
+    }
+
+
 def _record_and_analyze_endpoint_global(endpoint_key: str, client_ip: str, status_code: int, now_mono: float, window_sec: int):
     """
     Registra una petición en la ventana móvil global por endpoint (multi-IP) en RAM y devuelve:
@@ -2273,34 +2344,37 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                 g_total, g_distinct_ips, g_5xx, g_top_ips = _record_and_analyze_endpoint_global(
                     ep_key, target_client_ip, log.status_code, now_mono, g_win
                 )
-                g_thr = max(40, int(rule.threshold_count or 80))
-                if is_telemetry_ep:
-                    g_thr = max(g_thr, 300)
-                avg_per_ip = (g_total / float(g_distinct_ips)) if g_distinct_ips > 0 else 0.0
-                is_ddos_surge = (
-                    g_distinct_ips >= 3
-                    and g_total >= g_thr
-                    and (avg_per_ip >= 4.0 or g_total >= (g_thr * 2))
+                g_4xx = _count_endpoint_4xx_in_window(ep_key, now_mono, g_win)
+                ddos_eval = _evaluate_ddos_endpoint_surge(
+                    base_threshold=rule.threshold_count,
+                    pure_path_low=ep_pure_low,
+                    g_total=g_total,
+                    g_distinct_ips=g_distinct_ips,
+                    g_5xx=g_5xx,
+                    g_4xx=g_4xx,
+                    g_top_ips=g_top_ips,
+                    is_telemetry_ep=is_telemetry_ep,
                 )
-                is_5xx_collapse = g_5xx >= 25
 
-                if is_ddos_surge or is_5xx_collapse:
+                if ddos_eval['triggered']:
+                    offender_min = ddos_eval['offender_min_hits']
                     top_ip_map = dict(g_top_ips)
-                    offending_top = [(ip_x, cnt_x) for ip_x, cnt_x in g_top_ips if cnt_x >= 5]
-                    is_current_ip_offender = top_ip_map.get(target_client_ip, 0) >= 5
+                    offending_top = [(ip_x, cnt_x) for ip_x, cnt_x in g_top_ips if cnt_x >= offender_min]
+                    is_current_ip_offender = top_ip_map.get(target_client_ip, 0) >= offender_min
 
-                    # Solo culpar a la IP actual si realmente participa en la ráfaga (>= 5 reqs en ventana),
-                    # evitando marcar a un cliente legítimo ocasional que coincidió con un 503 del backend.
+                    # Solo culpar a la IP actual si realmente participa en la ráfaga (>= offender_min reqs en ventana),
+                    # evitando marcar a un cliente/cajero legítimo ocasional con 1–5 peticiones.
                     if is_current_ip_offender:
                         matched_any_rule = True
                         urgent_escalation = True
 
                     if not _is_in_event_cooldown(ep_key, rule.code, cooldown_sec=60.0):
-                        cause_lbl = (
-                            f"Colapso 5xx ({g_5xx} errores 5xx / {g_total} reqs en {g_win}s)"
-                            if is_5xx_collapse and not is_ddos_surge
-                            else f"DDoS Multi-IP ({g_total} reqs desde {g_distinct_ips} IPs, {g_5xx} errores 5xx en {g_win}s)"
-                        )
+                        if ddos_eval['is_5xx_collapse'] and not ddos_eval['is_volumetric_ddos']:
+                            cause_lbl = f"Colapso 5xx ({g_5xx} errores 5xx / {g_total} reqs en {g_win}s)"
+                        elif ddos_eval['is_error_flood'] and not ddos_eval['is_volumetric_ddos']:
+                            cause_lbl = f"Tormenta de errores 4xx/5xx ({g_4xx + g_5xx} errores desde {g_distinct_ips} IPs en {g_win}s)"
+                        else:
+                            cause_lbl = f"DDoS Multi-IP ({g_total} reqs desde {g_distinct_ips} IPs, {g_5xx} errores 5xx en {g_win}s)"
                         top_summary = ", ".join(f"{ip_x} ({cnt_x})" for ip_x, cnt_x in g_top_ips)
                         event_client_ip = (
                             target_client_ip
@@ -2319,6 +2393,8 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                                 'total_requests': g_total,
                                 'distinct_ips': g_distinct_ips,
                                 'errors_5xx': g_5xx,
+                                'errors_4xx': g_4xx,
+                                'avg_per_ip': round(ddos_eval['avg_per_ip'], 2),
                                 'window_seconds': g_win,
                                 'top_attackers': [{'ip': ip_x, 'count': cnt_x} for ip_x, cnt_x in g_top_ips],
                             },
@@ -2327,7 +2403,7 @@ def _evaluate_persisted_log(log, ctx, defer_node_update=False):
                             triggered_events.append(event)
                             risk_to_add += max(rule.risk_points, 95)
 
-                        # Escalar estrictamente a las Top 3 IPs agresoras reales (>= 5 reqs en ventana)
+                        # Escalar estrictamente a las Top 3 IPs agresoras reales (>= offender_min reqs en ventana)
                         for ip_x, cnt_x in offending_top[:3]:
                             if (
                                 (not is_current_ip_offender or ip_x != target_client_ip)

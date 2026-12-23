@@ -113,7 +113,7 @@ Al iniciar el contenedor `mithril-web`, el sistema configura automáticamente 15
 | `R-AUTH-BRUTE-401` | Heurística de Fuerza Bruta de Autenticación (`401`/`403` repetidos en logins/tokens) | `HIGH` | 15 hits / 60s | Candidato Bloqueo |
 | `R-HTTP-FLOOD-DOS` | Heurística de Inundación HTTP / Denegación de Servicio (DoS Capa 7, 10s + 60s) | `CRITICAL` | 300 reqs / 60s | Candidato Bloqueo |
 | `R-ENDPOINT-DOS-BURST` | Ráfaga DoS Concentrada contra un Mismo Endpoint (adaptativo: auth/herramientas/errores vs apps nativas, telemetría 2xx y navegador) | `CRITICAL` | 60 reqs / 10s (20 auth/bot) | Candidato + Alerta |
-| `R-DDOS-ENDPOINT-SURGE` | Inundación DDoS Multi-IP o Colapso 5xx por Endpoint (atribución solo a agresores) | `CRITICAL` | 80 reqs / 15s | Candidato + Emergencia |
+| `R-DDOS-ENDPOINT-SURGE` | Inundación DDoS Multi-IP (concentración real por IP), tormenta `4xx/5xx` o colapso `5xx` (nunca culpa flotas sanas con `1–5` reqs/IP) | `CRITICAL` | Adaptativo / 15s (25 `5xx`) | Candidato + Emergencia |
 | `R-DIRECT-IP-ACCESS` | Acceso Directo a IP Pública (Host IP cruda o vacío evadiendo Cloudflare/DNS) | `HIGH` | 1 hit / 60s | Candidato Bloqueo |
 
 ---
